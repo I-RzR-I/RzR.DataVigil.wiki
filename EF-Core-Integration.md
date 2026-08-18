@@ -8,13 +8,23 @@ DataVigil hooks into EF Core through interceptors. This page covers how the inte
 
 When you call `AddAuditInterceptors(sp)` on your `DbContextOptionsBuilder`, two interceptors get registered:
 
-1. **`AuditSaveChangesInterceptor`** - fires on every `SaveChanges` / `SaveChangesAsync`. This is the main CUD (create, update, delete) auditing path.
+1. **`AuditSaveChangesInterceptor`** - the main CUD (create, update, delete) auditing path. It works in two phases: it collects the changed entries on `SavingChanges` / `SavingChangesAsync` (while `EntityState` and original values are still intact), then patches store-generated values and persists on `SavedChanges` / `SavedChangesAsync`, once the write has actually succeeded.
 2. **`AuditCommandInterceptor`** - fires after SELECT queries complete (relational databases only). This is opt-in and only active when `IncludeReads()` is enabled.
 
 Both interceptors have safety guards built in:
 - They skip `AuditDbContextBase` descendants, so writing audit records doesn't trigger more audit records (infinite recursion prevention).
 - They only process `DbContext` types that were registered via `Intercept<TContext>()`.
 - They only look at entities that implement `IAuditable`.
+
+> **The `DbContext` must implement `IAuditableContext`.** Both interceptors check for it and return immediately when it is missing, so without it *nothing is audited at all* - no matter how the entities are marked. `GetExcludedEntityTypes()` can simply return an empty sequence if you have no exclusions.
+
+### Timing and failed saves
+
+Because records are persisted after the write succeeds:
+
+- Entities with database-generated keys (`int` IDENTITY, PostgreSQL `serial`) record the **real** primary key. Before, the audit row captured EF's temporary placeholder - a large negative number that matched no row in the table.
+- A `SaveChanges` that **throws produces no audit record**. The collected transaction is discarded in `SaveChangesFailed`, so a failed write no longer leaves behind a record describing a change that never happened.
+- Entities with client-generated keys (for example `Guid`) are unaffected either way.
 
 ---
 

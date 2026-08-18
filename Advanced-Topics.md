@@ -228,7 +228,7 @@ services.AddAuditRetentionService();
 
 `AuditRetentionService` is a `BackgroundService` that:
 
-- Runs every 24 hours
+- Purges once at host startup, then every 24 hours
 - Creates a DI scope, resolves `IAuditStore`
 - Calls `PurgeBeforeAsync(DateTimeOffset.UtcNow - RetentionDays)`
 - If `RetentionDays` is null, does nothing
@@ -266,6 +266,8 @@ var transaction = new AuditTransaction
 ```
 
 In EF-backed storage, the `Metadata` dictionary is serialized as JSON in a single column.
+
+> **Reserved key.** DataVigil writes `__datavigil.user.source` into `Metadata` on every transaction, recording how the actor was resolved. The pipeline overwrites that key unconditionally, so do not use it for your own data. Any key not starting with `__datavigil.` is yours.
 
 ---
 

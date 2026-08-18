@@ -21,7 +21,7 @@ The top-level record. One transaction per `SaveChanges` call (or per manual pipe
 | `TraceId` | `string` | Distributed trace ID |
 | `Source` | `string` | Application or service name |
 | `GdprState` | `GdprStorageState` | GDPR processing state of this transaction |
-| `Metadata` | `IDictionary<string, string>` | Custom key-value pairs (serialized as JSON) |
+| `Metadata` | `IDictionary<string, string>` | Custom key-value pairs (serialized as JSON). Always contains the reserved key `__datavigil.user.source` - see [Data provenance](#audit-identity-provenance) |
 | `Entries` | `ICollection<AuditEntry>` | The individual entity changes in this transaction |
 
 ### AuditEntry
@@ -48,6 +48,25 @@ One property per field that changed (or was captured for reads).
 | `PropertyType` | `string` | CLR type name (e.g., `"System.String"`) |
 | `OldValue` | `string` | Previous value (null for Create) |
 | `NewValue` | `string` | New value (null for Delete) |
+
+---
+
+## Audit identity provenance
+
+Every transaction records **how** its actor was determined, in `Metadata` under the reserved key
+`__datavigil.user.source`. The value is the `AuditUserSource` member name.
+
+| Value | Meaning |
+|-------|---------|
+| `ScopeContext` | Set explicitly via `IAuditScopeContext.SetUser()` |
+| `HttpContext` | Taken from the authenticated `HttpContext.User` |
+| `ThreadPrincipal` | Taken from `Thread.CurrentPrincipal` |
+| `Anonymous` | Resolution succeeded and there genuinely was no user |
+| `Unresolved` | Resolution failed - the missing user proves nothing about the action |
+| `Unspecified` | A resolver returned a real user but did not declare where it came from |
+
+This needs no schema change - `Metadata` was already persisted. It does mean `Metadata` now carries at
+least one entry on every transaction, where it was often `NULL` before.
 
 ---
 

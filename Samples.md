@@ -64,7 +64,7 @@ This is the reference implementation for non-web scenarios.
 ## Running a sample
 
 1. Make sure the target database is accessible (update the connection string in `appsettings.json`)
-2. `cd samples/ef/WebApiEfSqlServerNet6` (or whichever sample)
+2. `cd src/samples/ef/WebApiEfSqlServerNet6` (or whichever sample)
 3. `dotnet run`
 4. Create a post: `POST /api/posts` with a JSON body
 5. Check audit records: `GET /api/audit`

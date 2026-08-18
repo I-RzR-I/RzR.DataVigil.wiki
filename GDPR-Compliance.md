@@ -29,7 +29,7 @@ builder.Services.AddAuditTrail(options =>
 | Action | Method | What happens | Example |
 |--------|--------|-------------|---------|
 | Exclude | `ExcludeOnStorage(field)` | Property removed from the audit entry entirely | `CreditCard` property is gone |
-| Mask | `MaskOnStorage(field)` | First char + `***` + last char | `"alice@mail.com"` -> `"a***m"` |
+| Mask | `MaskOnStorage(field)` | First char + asterisks + last char, preserving the original length. Values of 2 characters or fewer become `***` | `"alice@mail.com"` -> `"a************m"` |
 | Anonymize | `AnonymizeOnStorage(field)` | Replaced with a fixed marker | `"Alice Smith"` -> `"[ANONYMIZED]"` |
 | Hash | `HashOnStorage(field)` | SHA-256 hex digest (64 characters) | `"123-45-6789"` -> `"a1b2c3...f6"` |
 | Custom | `TransformOnStorage(field, func)` | Your own `Func<string, string>` | Whatever you write |
@@ -120,9 +120,9 @@ options.Gdpr.ForEntity<Order>(e =>
 ```
 
 With this configuration:
-- The raw email is *never* stored (only the masked version `"a***m"`)
-- When an Admin queries, they see `"a***m"` (the stored masked value)
-- When a non-Admin queries, they see `"a***m"` masked again -> `"a***m"` (double-masked is the same as single-masked for this pattern)
+- The raw email is *never* stored (only the masked version `"a************m"`)
+- When an Admin queries, they see `"a************m"` (the stored masked value)
+- When a non-Admin queries, they see `"a************m"` masked again -> `"a************m"` (re-masking an already-masked value of 3+ characters is a no-op)
 
 This matters more with different action types. For example, you might hash on storage but anonymize on retrieval for non-privileged users - so they see `[ANONYMIZED]` instead of the hash.
 

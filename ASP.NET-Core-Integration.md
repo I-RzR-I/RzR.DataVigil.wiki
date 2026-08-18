@@ -95,6 +95,21 @@ If there were no reads during the request (or read auditing is disabled), the mi
 | Correlation ID | `Activity.Current?.Id` | `X-Correlation-Id` -> `X-Request-Id` -> `Activity.Current?.Id` |
 | Trace ID | `Activity.Current?.TraceId` | `HttpContext.TraceIdentifier` -> `Activity.Current?.TraceId` |
 | IP address | Not available | `HttpContext.Connection.RemoteIpAddress` |
-| Roles/Claims | Not extracted | Extracted from `HttpContext.User.Claims` |
+| Roles/Claims | Not extracted | Extracted from `HttpContext.User.Claims`, honouring each identity's configured `ClaimsIdentity.RoleClaimType` |
+| Provenance recorded | `ScopeContext` / `ThreadPrincipal` / `Anonymous` | `ScopeContext` / `HttpContext` / `Anonymous` |
+
+### Registration order
+
+`AddAuditTrailAspNetCore()` may be called **before or after** `AddAuditTrail()`. Resolver precedence is
+explicit and no longer depends on call order:
+
+```
+explicitly configured resolver  >  AspNetCoreUserResolver  >  DefaultUserResolver
+```
+
+A resolver you register through `options.UseUserResolver<T>()` always wins, in either order. If an
+ASP.NET Core host still ends up on the non-HTTP `DefaultUserResolver` - for instance because
+`AddAuditTrailAspNetCore()` was never called - a startup diagnostic logs a warning so it does not go
+unnoticed. It warns only; it never fails startup, since a host may legitimately run a custom resolver.
 
 For worker services and console apps, don't install this package. Use `IAuditScopeContext.SetUser()` instead — see [Advanced Topics](Advanced-Topics#worker-services-and-console-apps).

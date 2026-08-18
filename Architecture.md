@@ -36,7 +36,10 @@ Here's what happens when your application calls `SaveChangesAsync()` on an inter
   DbContext.SaveChangesAsync()
         │
         ▼
-  AuditSaveChangesInterceptor.SavingChangesAsync()
+  AuditSaveChangesInterceptor.SavingChangesAsync()   [PHASE 1 - collect]
+        │
+        │   Collection must happen here: EF resets EntityState and refreshes
+        │   original values once the write completes.
         │
         ├── Filters ChangeTracker entries:
         │     - Must implement IAuditable
@@ -53,17 +56,28 @@ Here's what happens when your application calls `SaveChangesAsync()` on an inter
         │     - Removes excluded fields (IAuditableEntity.GetExcludedFields())
         │
         ▼
+  Transaction stashed per DbContext, then the real database write runs
+        │
+        ▼
+  AuditSaveChangesInterceptor.SavedChangesAsync()    [PHASE 2 - persist]
+        │
+        ├── Patches store-generated values now that the write has succeeded:
+        │     - Database-generated keys (int IDENTITY, serial) replace EF's
+        │       temporary placeholders on EntityId and on the key property row
+        │
+        ▼
   AuditPipeline.ProcessAsync(AuditTransaction)
         │
         ├── 1. Enriches transaction:
         │       UserId, UserName, IpAddress   <- IAuditUserResolver
         │       Source                        <- IAuditSourceResolver
         │       CorrelationId, TraceId        <- IAuditCorrelationProvider
+        │       Metadata["__datavigil.user.source"] <- how the actor was resolved
         │
         ├── 2. GDPR storage policies:
         │       GdprProcessor.ApplyStoragePolicies(entry)
         │         → Exclude: removes property entirely
-        │         → Mask:    "alice@mail.com" → "a***m"
+        │         → Mask:    "alice@mail.com" → "a************m"
         │         → Anonymize: "[ANONYMIZED]"
         │         → Hash:   SHA-256 hex
         │         → Custom: your Func<string,string>
@@ -73,10 +87,15 @@ Here's what happens when your application calls `SaveChangesAsync()` on an inter
         │       IAuditStore.SaveAsync(transaction)
         │
         ▼
-  Original SaveChanges proceeds normally
+  SaveChanges returns to the caller
 ```
 
-The interceptor fires *before* the actual database save. If the audit pipeline throws, the main save still goes through - audit failures are handled gracefully.
+Audit records are persisted *after* the database write has succeeded, not before it is attempted. Two consequences:
+
+- Entities with database-generated keys record the **real** key, not EF's temporary placeholder.
+- A `SaveChanges` call that **throws produces no audit record** - the collected transaction is discarded in `SaveChangesFailed`. An audit trail should describe what happened, not what was attempted.
+
+If the audit pipeline itself fails, the business write still stands; the failure is logged as a warning rather than propagated.
 
 ---
 
@@ -140,7 +159,7 @@ Storage policies are irreversible. The raw data is gone after transformation. Re
 
 ## DI Registration Order
 
-The order matters because each registration builds on what came before:
+`AddAuditTrail()` must come first, because it creates the `AuditTrailOptions` object every later call depends on. Beyond that, **resolver precedence no longer depends on call order** - an explicitly configured resolver wins over the ASP.NET Core one, which wins over the built-in default, whichever order you register them in.
 
 ```
 1. AddAuditTrail(options => { ... })     <- creates AuditTrailOptions, registers core services

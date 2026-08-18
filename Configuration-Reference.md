@@ -40,7 +40,8 @@ builder.Services.AddAuditTrail(options =>
 | `GlobalExclusions` | `ICollection<Type>` | Entity types excluded from auditing everywhere |
 | `Exclude<TEntity>()` | fluent | Adds a type to global exclusions |
 | `UseUserResolver<T>()` | fluent | Registers a custom `IAuditUserResolver` implementation |
-| `UseSourceResolver<T>()` | fluent | Registers a custom `IAuditSourceResolver` implementation |
+| `UseSourceResolver<T>()` | fluent | Registers a custom `IAuditSourceResolver` implementation (Scoped) |
+| `UseSourceResolver<T>(ServiceLifetime)` | fluent | Same, with an explicit lifetime. The built-in default resolver is a Singleton; pass `ServiceLifetime.Singleton` if your resolver is stateless and must be injectable into a singleton |
 
 ---
 
@@ -135,7 +136,7 @@ options.Gdpr.ForEntity<Customer>(entity =>
 | Method | Result |
 |--------|--------|
 | `ExcludeOnStorage(field)` | Property removed from audit entry entirely |
-| `MaskOnStorage(field)` | `"alice@mail.com"` -> `"a***m"` |
+| `MaskOnStorage(field)` | `"alice@mail.com"` -> `"a************m"` (length preserved) |
 | `AnonymizeOnStorage(field)` | Replaced with `"[ANONYMIZED]"` |
 | `HashOnStorage(field)` | SHA-256 hex digest (64 characters) |
 | `TransformOnStorage(field, Func<string,string>)` | Your custom transformation function |

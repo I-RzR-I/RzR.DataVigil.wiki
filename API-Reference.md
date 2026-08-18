@@ -74,6 +74,10 @@ public interface IAuditUserResolver
 }
 ```
 
+Return a success result carrying a **null response** for a genuinely anonymous action, and a **failure
+result** only when resolution actually broke down - the pipeline records those as `Anonymous` and
+`Unresolved` respectively, overriding any `Source` stamped on the response. Never return a bare `null`.
+
 #### `IAuditSourceResolver`
 
 ```csharp
@@ -146,6 +150,45 @@ public enum GdprStorageState
 }
 ```
 
+#### `AuditUserSource`
+
+Records how the actor on a transaction was determined. Written by `AuditPipeline` into
+`AuditTransaction.Metadata` under `AuditMetadataKeys.UserSource`, as the member **name**.
+
+```csharp
+namespace RzR.DataVigil.Abstractions.Enums;
+
+public enum AuditUserSource
+{
+    Unspecified     = 0,   // a resolver returned a real user but did not declare where it came from
+    Unresolved      = 1,   // resolution failed - absence of a user proves nothing about the action
+    Anonymous       = 2,   // resolution succeeded and there genuinely was no user
+    ScopeContext    = 3,   // set explicitly via IAuditScopeContext.SetUser()
+    HttpContext     = 4,   // taken from the authenticated HttpContext.User
+    ThreadPrincipal = 5    // taken from Thread.CurrentPrincipal
+}
+```
+
+`Anonymous` and `Unresolved` are the distinction that matters: without it, an audit record with no
+`UserId` is ambiguous between "nobody was signed in" and "identity resolution broke down".
+
+---
+
+### Constants
+
+#### `AuditMetadataKeys`
+
+```csharp
+namespace RzR.DataVigil.Abstractions.Constants;
+
+public static class AuditMetadataKeys
+{
+    public const string UserSource = "__datavigil.user.source";
+}
+```
+
+Keys prefixed `__datavigil.` are reserved by the library and overwritten on every transaction.
+
 ---
 
 ### Models
@@ -210,8 +253,15 @@ public class AuditUserInfo
     public string IpAddress { get; set; }
     public IEnumerable<string> Roles { get; set; }
     public IDictionary<string, string> Claims { get; set; }
+    public AuditUserSource Source { get; set; }
 }
 ```
+
+`Roles` and `Claims` are resolved for use at retrieval time and are **not persisted** - `AuditTransaction`
+has no corresponding columns. Only `UserId`, `UserName` and `IpAddress` reach storage.
+
+Custom `IAuditUserResolver` implementations should set `Source`. Leaving it unset records
+`AuditUserSource.Unspecified`.
 
 #### `AuditTransactionQuery`
 
