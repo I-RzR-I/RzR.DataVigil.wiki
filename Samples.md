@@ -26,6 +26,21 @@ Each sample includes:
 - GDPR policy configuration (in the .NET 6+ variants)
 - Controllers for `Posts`, `Comments`, and `Audit`
 
+`WebApiEfPostgreSqlNet9` additionally demonstrates the route-accessor overload of
+`AddAuditTrailAspNetCore()`, so its audit transactions carry the matched route template as well as the
+request method:
+
+```csharp
+serviceCollection.AddAuditTrailAspNetCore(ResolveRouteTemplate);
+
+private static string ResolveRouteTemplate(HttpContext httpContext)
+    => (httpContext.GetEndpoint() as RouteEndpoint)?.RoutePattern?.RawText;
+```
+
+The other web API samples call the parameterless overload and record the method only. See
+[ASP.NET Core Integration](ASP.NET-Core-Integration#recording-the-http-operation) for why the accessor is
+supplied by the application rather than the library.
+
 ### EF Core + SQL Server
 
 | Project | .NET Version | Pattern |
@@ -75,77 +90,4 @@ For the worker sample, it runs as a background service and logs audit events per
 
 ---
 
-# FAQ and Troubleshooting
-
-## Common questions
-
-### Do I need all the packages?
-
-No. `RzR.DataVigil.Core` is the only mandatory one. Add `EFCore` if you want automatic interception, `AspNetCore` if you're in a web app, and one storage package. See the [Package Reference Summary](Home#packages-at-a-glance).
-
-### Can I audit multiple DbContexts?
-
-Yes. Call `options.EfCore.Intercept<T>()` for each context, and make sure each context registration includes `opts.AddAuditInterceptors(sp)`.
-
-### What .NET versions are supported?
-
-The library targets **.NET Standard 2.1**, which means .NET Core 3.0+, .NET 5+, .NET 6+, etc. The MongoDB storage package targets **net8.0** specifically because the MongoDB EF Core provider requires it. The sample projects demonstrate usage across .NET 5 through .NET 9.
-
-### Can I use a different database for the audit store vs. my app?
-
-Yes, and it's recommended. The `AuditDb` connection string points to the audit database, while your app's `DbContext` uses its own connection string. They're completely independent.
-
-### What happens if the audit store fails?
-
-The main `SaveChanges` still goes through. Audit failures are handled within the pipeline and don't block or roll back the application's database operations.
-
-### Does read auditing affect performance?
-
-It adds overhead because the interceptor fires on every SELECT. For high-throughput read scenarios, test the impact before enabling it in production. Consider enabling it only on specific contexts or using manual read logging (`AuditReadService`) for targeted auditing.
-
----
-
-## Troubleshooting
-
-### Audit records aren't being created
-
-Check these in order:
-1. Is your entity marked with `IAuditable`?
-2. Did you call `options.EfCore.Intercept<YourDbContext>()`?
-3. Did you call `opts.AddAuditInterceptors(sp)` in your `AddDbContext` registration?
-4. Did you call `AddAuditTrailEfCore()`?
-5. Did you register a storage provider (`AddAuditTrailSqlServer()`, etc.)?
-6. For SQL-based stores: did you run the migration (`MigrateAuditSqlServerDb()`)?
-
-### "No service for type 'IAuditStore'" exception
-
-You forgot to register a storage provider. Add one of:
-- `services.AddAuditTrailSqlServer()`
-- `services.AddAuditTrailPostgreSqlServer()`
-- `services.AddAuditTrailMongoDb()`
-- `services.AddAuditTrailFileStorage()`
-
-### UserId is null in audit records
-
-In ASP.NET Core: make sure `AddAuditTrailAspNetCore()` is called and the request has an authenticated user. Check that your auth middleware runs before the controller.
-
-In a worker/console: you need to call `IAuditScopeContext.SetUser()` explicitly before pushing transactions.
-
-### GDPR policies aren't being applied
-
-Verify that:
-1. The entity type in `ForEntity<T>()` matches the entity being audited
-2. The property expression points to the right field
-3. The entity implements `IAuditable` (GDPR policies only apply to auditable entities)
-
-### Read entries show up but are empty
-
-Make sure you called `IncludeReadProperties()` on the EF Core options. Without it, only entity names and IDs are captured - no property details.
-
-### Infinite recursion / stack overflow on SaveChanges
-
-This shouldn't happen if you're using the library correctly. The interceptor has a built-in guard that skips any `DbContext` inheriting from `AuditDbContextBase`. If you're seeing this, make sure your audit `DbContext` extends `AuditDbContextBase` (the storage packages handle this automatically).
-
-### File storage: "file is in use" errors
-
-`FileAuditStore` uses `lock` for thread safety, but it won't protect against multiple processes writing to the same directory. If you have multiple app instances, use a database-backed store instead of file storage.
+Hitting something unexpected while running a sample? See [FAQ & Troubleshooting](FAQ-and-Troubleshooting).

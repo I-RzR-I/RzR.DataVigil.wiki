@@ -26,6 +26,38 @@ Because records are persisted after the write succeeds:
 - A `SaveChanges` that **throws produces no audit record**. The collected transaction is discarded in `SaveChangesFailed`, so a failed write no longer leaves behind a record describing a change that never happened.
 - Entities with client-generated keys (for example `Guid`) are unaffected either way.
 
+### Cancellation
+
+`AuditPipeline.ProcessAsync` takes a `CancellationToken`. When **your own** token is cancelled while the pipeline is working, it returns a failure carrying the message key `AuditResultCodes.OperationCanceled` (`"DATAVIGIL.AUDIT.CANCELED"`) instead of letting the `OperationCanceledException` escape. Test for it with the `IsAuditCanceled()` extension on `IResult`:
+
+```csharp
+using RzR.DataVigil.Abstractions.Extensions;
+
+var result = await pipeline.ProcessAsync(transaction, stoppingToken);
+
+if (result.IsSuccess)
+    return;
+
+if (result.IsAuditCanceled())
+{
+    // Shutdown or an aborted request. Expected, so demote it.
+    _logger.LogDebug("Audit write abandoned because the host is shutting down.");
+    return;
+}
+
+_logger.LogError("Audit write failed: {Reason}",
+    string.Join("; ", result.Messages.Select(m => m.Message)));
+```
+
+Two things to be clear about:
+
+- **It is still a failure, and no record was written.** `IsAuditCanceled()` does not turn the result into a success. The record is genuinely missing. The flag only tells you *why* - an expected shutdown rather than a defect - so you can keep it out of error reporting without pretending the write happened. An audit library must never report a write it did not make.
+- **Match on the key, not on the message text.** The text comes from an exception the library doesn't own and is culture dependent. `AuditResultCodes.OperationCanceled` is the stable identifier.
+
+The classification is narrow on purpose. The pipeline only maps to this code when `cancellationToken.IsCancellationRequested` is true, so a cancellation raised by something else - a command timeout inside the store, say - stays an ordinary failure.
+
+> **The `SaveChanges` interceptor passes `CancellationToken.None` deliberately**, not the token given to `SaveChangesAsync`. By the time `SavedChanges` / `SavedChangesAsync` runs, the business write has already committed. Abandoning the audit at that point would leave a committed change with nothing describing it, which is the worse trade. So the EF Core CUD path never reports cancellation - you see it on paths where you supply the token yourself, such as manual transactions in a worker service.
+
 ---
 
 ## Marking entities for auditing

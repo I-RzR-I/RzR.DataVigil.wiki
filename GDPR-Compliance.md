@@ -1,4 +1,4 @@
-# GDPR Compliance
+﻿# GDPR Compliance
 
 DataVigil has built-in support for GDPR at the field level. You pick which properties on which entities need protection, and the library handles the transformations automatically. There are two independent layers - storage policies and retrieval policies - plus a right-to-erasure mechanism for Article 17 requests.
 
@@ -78,7 +78,7 @@ When calling `IAuditStore.QueryAsync()`, pass a context describing the current u
 ```csharp
 var context = new GdprRetrievalContext
 {
-    UserRoles  = new[] { "Admin" },
+    UserRoles = new[] { "Admin" },
     UserClaims = new Dictionary<string, string> { ["gdpr"] = "full" }
 };
 
@@ -164,6 +164,32 @@ This walks through every `AuditTransaction` where `UserId == "user-123"` and rep
 | `GdprState` | whatever it was | `Erased` |
 
 The audit entries themselves (entity changes, timestamps, actions) remain intact. You keep the structural audit trail for compliance, but the person behind the actions can no longer be identified.
+
+### Over-long user identifiers
+
+`AnonymizeByUserAsync` truncates the `userId` argument to the storage column length before it looks anything up. All four stores do this - SQL Server, PostgreSQL, MongoDB and file - through the same `AuditColumnValue.TruncateToColumnLength` the write path uses, so the argument is shortened exactly the way the stored value was.
+
+This is not a detail. The audit pipeline truncates an over-long `UserId` on the way in, so what is stored is a 256-character prefix. An erasure request carrying the full identifier would match nothing, report success, and leave every one of that user's transactions in place. Every later request would fail the same way, so those records would survive Article 17 forever. Truncating the argument makes the lookup compare like with like.
+
+```csharp
+// Both calls erase the same records: the stored UserId is the first 256
+// characters of whatever the identity provider issued.
+await store.AnonymizeByUserAsync(subjectId);
+await store.AnonymizeByUserAsync(subjectId.Substring(0, 256));
+```
+
+The same applies to a subject-access request: look the subject up by the truncated identifier, or you will report that no records exist when they do.
+
+### Reading a truncated identifier
+
+If a transaction's `Metadata` contains the reserved key `__datavigil.oversize`, the listed fields were shortened or dropped before the write. The value is a comma-separated list of property names in the fixed order `UserId,UserName,IpAddress,Source,CorrelationId,TraceId`.
+
+- `UserId`, `UserName`, `IpAddress` and `Source` hold a prefix of the original value, not the original.
+- `CorrelationId` and `TraceId` are stored as `null`, because a truncated join key would be false evidence.
+
+When the key is absent, nothing was guarded - the pipeline removes it rather than leaving a stale marker behind, so its presence is always a live statement about that record.
+
+Treat a listed `UserId` as identifying the actor only as far as the prefix goes, both when answering a subject-access request and when scoping an erasure. See [Data Model - Column length guards](Data-Model#column-length-guards) for the limits and the reasoning behind them.
 
 ---
 

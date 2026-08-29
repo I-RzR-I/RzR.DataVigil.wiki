@@ -74,7 +74,12 @@ Here's what happens when your application calls `SaveChangesAsync()` on an inter
         │       CorrelationId, TraceId        <- IAuditCorrelationProvider
         │       Metadata["__datavigil.user.source"] <- how the actor was resolved
         │
-        ├── 2. GDPR storage policies:
+        ├── 2. Guards column lengths (AuditColumnValue.TruncateToColumnLength):
+        │       UserId, UserName, IpAddress, Source  -> truncated to fit
+        │       CorrelationId, TraceId               -> rejected to null
+        │       Metadata["__datavigil.oversize"]     <- names any guarded field
+        │
+        ├── 3. GDPR storage policies:
         │       GdprProcessor.ApplyStoragePolicies(entry)
         │         → Exclude: removes property entirely
         │         → Mask:    "alice@mail.com" → "a************m"
@@ -83,7 +88,7 @@ Here's what happens when your application calls `SaveChangesAsync()` on an inter
         │         → Custom: your Func<string,string>
         │       Sets GdprStorageState on the transaction
         │
-        ├── 3. Persists:
+        ├── 4. Persists:
         │       IAuditStore.SaveAsync(transaction)
         │
         ▼
@@ -96,6 +101,19 @@ Audit records are persisted *after* the database write has succeeded, not before
 - A `SaveChanges` call that **throws produces no audit record** - the collected transaction is discarded in `SaveChangesFailed`. An audit trail should describe what happened, not what was attempted.
 
 If the audit pipeline itself fails, the business write still stands; the failure is logged as a warning rather than propagated.
+
+### One truncation rule, shared by two paths
+
+The pipeline brings resolved values within their storage column length before persisting, rather than leaving it to the store. The guard sits in the pipeline because resolvers are public extension points: a third-party `IAuditUserResolver` returning an over-long value would bypass a guard placed in the resolver layer, and the over-long value would fail the insert and lose the entire audit record.
+
+Truncation itself has exactly one definition, `RzR.DataVigil.Core.Helpers.AuditColumnValue.TruncateToColumnLength`. Two different paths call it:
+
+- The **write path** (`AuditPipeline`), shortening a value on its way into storage.
+- The **erasure lookup** in every store (`AnonymizeByUserAsync`), shortening the `userId` it was asked to erase before matching it against stored rows.
+
+These two are bound by a correctness invariant. A stored `UserId` was truncated on the way in, so the lookup has to shorten its argument the same way to find it. A lookup that shortened differently - or not at all - would match nothing, and a GDPR erasure request would silently succeed while erasing no record. That is why the rule is one shared helper rather than a duplicated `Substring` at each call site.
+
+The helper also never splits a surrogate pair. A lone high surrogate is not encodable as valid UTF-8; on PostgreSQL it either fails the insert or is silently replaced with U+FFFD, which would reintroduce the failure the truncation exists to prevent, and would make the two paths disagree.
 
 ---
 

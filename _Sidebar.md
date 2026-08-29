@@ -20,4 +20,4 @@
 
 **Resources**
 - [Samples](Samples)
-- [FAQ & Troubleshooting](Samples#faq-and-troubleshooting)
+- [FAQ & Troubleshooting](FAQ-and-Troubleshooting)

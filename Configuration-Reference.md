@@ -2,6 +2,8 @@
 
 Every configurable option lives under `AuditTrailOptions`, which you set up inside `AddAuditTrail(options => { ... })`. This page documents all of them.
 
+Two sets of fixed constants also shape what the library stores and returns: [AuditQueryLimits](#auditquerylimits) and [AuditColumnLengths](#auditcolumnlengths). You cannot change them, but you need their values to use the library correctly.
+
 ---
 
 ## AuditTrailOptions
@@ -96,6 +98,7 @@ options.Storage.UseFile("/var/audit-logs");
 | `FilePath` | `string` | `null` | Directory path for JSON file storage |
 | `Schema` | `string` | `"audit"` | Database schema for SQL Server / PostgreSQL tables |
 | `RetentionDays` | `int?` | `null` | If set, records older than this many days can be purged |
+| `ThrowOnUnsupportedPostgreSqlVersion` | `bool` | `false` | Fail startup instead of warning when the PostgreSQL server is older than the tested minimum. PostgreSQL only, the other providers ignore it. |
 
 | Method | What it does |
 |--------|-------------|
@@ -104,6 +107,32 @@ options.Storage.UseFile("/var/audit-logs");
 | `UseMongoDb(string connStr, string dbName)` | Sets `ConnectionString` and `DatabaseName` for MongoDB |
 | `UseFile(string dirPath)` | Sets `FilePath` for file-based storage |
 | `WithRetention(int days)` | Sets `RetentionDays`. Pair with `AddAuditRetentionService()` for automatic background purge. |
+
+### Unsupported PostgreSQL versions
+
+PostgreSQL 13 is the lowest major version this library is tested against. PostgreSQL 12 is end of life, so nothing below 13 carries a tested claim.
+
+`MigrateAuditPostgreSqlDb()` reads the server version either way. What it does with the answer is what this flag controls:
+
+| `ThrowOnUnsupportedPostgreSqlVersion` | Behavior when the server is below major 13 |
+|--------|-------------|
+| `false` (default) | `Migrate()` runs first. Once it succeeds, `AuditPostgreSqlServerVersionDiagnostic` logs the version at `Warning`. Startup continues. |
+| `true` | The version check runs **before** `Migrate()`. It throws `NotSupportedException` and no migration is applied, so the audit database is never left half-migrated. |
+
+```csharp
+builder.Services.AddAuditTrail(options =>
+{
+    options.Storage.UsePostgreSql(
+        builder.Configuration.GetConnectionString("AuditDb"));
+
+    // Refuse to start against an untested server instead of warning about it.
+    options.Storage.ThrowOnUnsupportedPostgreSqlVersion = true;
+});
+```
+
+If the version cannot be read at all (the connection fails, or the provider is not Npgsql), neither path fires. The strict check returns without throwing, and the advisory logs at `Debug` instead of `Warning`. A diagnostic never blocks a startup it could not evaluate.
+
+> NOTE: turn this on in environments where you control the server version, such as CI and production. Leaving it off is the safer default for a library that may be dropped into an estate you do not own.
 
 ---
 
@@ -166,6 +195,55 @@ entity.MaskOnRetrieval(c => c.Email, access =>
 | `AllowClaim(string type, string value)` | Users with this specific claim see the raw value |
 
 Access evaluation is OR-based. Any single matching role or claim grants access.
+
+---
+
+## AuditQueryLimits
+
+`RzR.DataVigil.Abstractions.Constants.AuditQueryLimits`. Fixed paging bounds, not options. Every store applies them to the `Skip` and `Take` carried by the `AuditTransactionQuery` you pass to `QueryAsync`, so the same request produces the same page whichever backend serves it.
+
+| Constant | Value | Meaning |
+|----------|-------|---------|
+| `DefaultTake` | `10` | The page size substituted when a caller asks for a negative `Take` |
+| `MaxTake` | `500` | The largest page any store will serve. A larger request is capped, never rejected |
+| `MinSkip` | `0` | The smallest offset any store will accept |
+
+`AuditTransactionQuery` itself defaults to `Skip = 0` and `Take = 10`, so a query you never touch is already inside the bounds.
+
+### What each store does with your paging values
+
+| You request | The store executes | What you see |
+|-------------|--------------------|--------------|
+| `Skip = -5` | `Skip = 0` | A `Debug` trace. Nothing else changes. |
+| `Take = -1` | `Take = 10` | A `Debug` trace. Nothing else changes. |
+| `Take = 0` | Nothing | An empty successful result. The store returns without querying at all. |
+| `Take = 1000` | `Take = 500` | A `Warning`. You get 500 records, the rest stay reachable through `Skip`. |
+
+> WARNING: a capped page is a short page. If your code pages with `while (page.Count == pageSize)`, a request above `MaxTake` will stop the loop on the first iteration and silently truncate an audit export. See [Storage Providers](Storage-Providers#paging-is-bounded-in-every-store) for how to page correctly.
+
+---
+
+## AuditColumnLengths
+
+`RzR.DataVigil.Abstractions.Constants.AuditColumnLengths`. The six audit column widths. Two places read these same constants: the EF Core mapping (`HasMaxLength` on `AuditTransactions`) and the length guard that runs in the audit pipeline before anything is written. Sharing one source is the point, because a validation rule that disagrees with the schema turns an oversize value into a write failure at the database.
+
+| Constant | Length | Column | If the value is longer |
+|----------|--------|--------|------------------------|
+| `UserId` | 256 | `AuditTransactions.UserId` | Truncated |
+| `UserName` | 256 | `AuditTransactions.UserName` | Truncated |
+| `IpAddress` | 64 | `AuditTransactions.IpAddress` | Truncated |
+| `Source` | 512 | `AuditTransactions.Source` | Truncated |
+| `CorrelationId` | 256 | `AuditTransactions.CorrelationId` | Dropped, stored as `null` |
+| `TraceId` | 256 | `AuditTransactions.TraceId` | Dropped, stored as `null` |
+
+Identity and origin fields are truncated because a shortened value still carries evidence. `CorrelationId` and `TraceId` are dropped instead, because a truncated correlation key is worse than an absent one: it joins to the wrong request.
+
+Either way the transaction is still written, and the guard leaves a trail:
+
+- The affected field names go into transaction metadata under the key `__datavigil.oversize`.
+- The field names and their sizes are logged.
+
+If you see that metadata key appearing, the usual cause is a custom `IAuditUserResolver` or `IAuditSourceResolver` returning something larger than expected.
 
 ---
 

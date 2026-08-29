@@ -46,7 +46,19 @@ On the GDPR side, you can define field-level rules that mask, hash, anonymize, o
 | `RzR.DataVigil.Storage.EfMongoDb` | MongoDB audit store | Pick one storage |
 | `RzR.DataVigil.Storage.File` | JSON file audit store | Pick one storage |
 
-All library packages target **.NET Standard 2.1** (except MongoDB which targets **net8.0**). EF Core 5.0+ is the minimum for the interceptor layer.
+All library packages target **.NET Standard 2.1** (except MongoDB which targets **net8.0**). EF Core 5.0+ is the minimum for the interceptor layer. For PostgreSQL, **13** is the tested minimum major version.
+
+---
+
+## Behaviour worth knowing up front
+
+Three defaults surprise people often enough to belong on the front page.
+
+- **Query paging is bounded.** `Take` is capped at 500, `Take = 0` returns nothing, and negatives normalise. A short page is the cap, not the end of the data - page with `Skip`. See [Getting Started](Getting-Started).
+- **Audit columns are length-guarded before the write.** An over-long user name or correlation ID is truncated or dropped and noted in the transaction metadata, instead of failing the insert and losing the whole audit record. See [Advanced Topics](Advanced-Topics#transaction-metadata).
+- **`AddAuditTrailAspNetCore()` is order-independent.** It never displaces a resolver you registered yourself, and a startup diagnostic warns if HTTP identity is not going to reach your audit records. See [ASP.NET Core Integration](ASP.NET-Core-Integration).
+
+If something is not behaving the way you expect, start at [FAQ & Troubleshooting](FAQ-and-Troubleshooting).
 
 ---
 

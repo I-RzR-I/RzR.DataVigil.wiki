@@ -1,6 +1,6 @@
-# Advanced Topics
+﻿# Advanced Topics
 
-This page covers scenarios beyond the basic web API setup: worker services, manual audit entries, custom resolvers, data retention, and other less common configuration paths.
+This page covers scenarios beyond the basic web API setup: worker services, manual audit entries, custom resolvers, querying, data retention, index upgrades, and other less common configuration paths.
 
 ---
 
@@ -16,7 +16,7 @@ No `HttpContext` exists in background services or console applications, so the A
 <!-- or any other storage package -->
 ```
 
-Don't install `RzR.DataVigil.AspNetCore` — it depends on `HttpContext`.
+Don't install `RzR.DataVigil.AspNetCore` - it depends on `HttpContext`.
 
 ### DI registration
 
@@ -54,7 +54,9 @@ scopeContext.SetUser(new AuditUserInfo
 });
 ```
 
-The `IAuditScopeContext` is scoped, so the user identity is tied to the DI scope lifetime. When the scope disposes, the user is cleared.
+The `IAuditScopeContext` is scoped, so the user identity is tied to the DI scope lifetime. A fresh DI scope gives you a fresh context with nothing set.
+
+`Dispose()` does **not** clear the values. It is deliberately a no-op. Work started inside a request and still running after the request scope is torn down would otherwise read back "nothing was ever set" and silently inherit the ambient request's identity and correlation id, so a background job that had declared its own would be recorded under an unrelated end user. To clear a value explicitly, call `SetUser(null)` or `SetCorrelationId(null)`.
 
 ### Pushing transactions manually
 
@@ -79,8 +81,8 @@ var transaction = new AuditTransaction
                 {
                     PropertyName = "Status",
                     PropertyType = "System.String",
-                    OldValue     = "Pending",
-                    NewValue     = "Shipped"
+                    OldValue = "Pending",
+                    NewValue = "Shipped"
                 }
             }
         }
@@ -207,6 +209,58 @@ services.AddScoped<IAuditCorrelationProvider, MyCorrelationProvider>();
 
 ---
 
+## Querying the audit trail
+
+`IAuditStore.QueryAsync()` reads records back out. Pass an `AuditTransactionQuery` to filter and page; every store returns transactions newest first, ordered by `Timestamp` descending then `Id` descending.
+
+```csharp
+var store = serviceProvider.GetRequiredService<IAuditStore>();
+
+var result = await store.QueryAsync(new AuditTransactionQuery
+{
+    UserId = "alice@contoso.com",
+    FromUtc = DateTimeOffset.UtcNow.AddDays(-7),
+    Skip = 0,
+    Take = 200
+}, cancellationToken: cancellationToken);
+```
+
+### Paging bounds
+
+Paging values are bounded identically by every store (SQL Server, PostgreSQL, MongoDB and File), so the same request produces the same page whichever backend serves it. The bounds live in `AuditQueryLimits`:
+
+| Value | Constant | Behavior |
+|-------|----------|----------|
+| `Take` above 500 | `AuditQueryLimits.MaxTake` | Capped to 500 and logged at **Warning**. The request is never rejected. |
+| `Take` = 0 | - | Returns an empty result without touching the database. |
+| `Take` below 0 | `AuditQueryLimits.DefaultTake` | Normalized to 10 and logged at Debug. |
+| `Skip` below 0 | `AuditQueryLimits.MinSkip` | Normalized to 0 and logged at Debug. |
+
+> **A short page no longer means "no more records".** If you asked for more than 500 you got 500, and the rest are still reachable by advancing `Skip`. Treating a short page as the end of the trail is the mistake this cap makes possible, which is why the cap is logged at Warning rather than silently.
+
+Loop until a page comes back with fewer rows than the cap you actually got, not fewer than the count you asked for:
+
+```csharp
+const int pageSize = 500;       // AuditQueryLimits.MaxTake
+var skip = 0;
+
+while (true)
+{
+    var page = await store.QueryAsync(
+        new AuditTransactionQuery { Skip = skip, Take = pageSize }, cancellationToken: cancellationToken);
+
+    var batch = page.Response?.ToList() ?? new List<AuditTransaction>();
+    if (batch.Count == 0)
+        break;
+
+    Process(batch);
+
+    skip += batch.Count;
+}
+```
+
+---
+
 ## Data retention
 
 Audit tables grow over time. The retention feature lets you cap how long records are kept.
@@ -254,9 +308,9 @@ Each `AuditTransaction` has a `Metadata` property (`IDictionary<string, string>`
 ```csharp
 var transaction = new AuditTransaction
 {
-    Id        = Guid.NewGuid(),
+    Id = Guid.NewGuid(),
     Timestamp = DateTimeOffset.UtcNow,
-    Metadata  = new Dictionary<string, string>
+    Metadata = new Dictionary<string, string>
     {
         ["RequestPath"] = "/api/orders",
         ["BatchId"] = "BATCH-2026-04-16"
@@ -280,3 +334,59 @@ options.Storage.Schema = "my_audit_schema";
 ```
 
 This affects all three tables (`AuditTransactions`, `AuditEntries`, `AuditEntryProperties`). Make sure to set it *before* running migrations.
+
+---
+
+## Upgrading the AuditTransactions indexes
+
+Two new migrations per relational provider rebuild every secondary index on `AuditTransactions` into a composite ending in `Id`. The trailing `Id` matches the sort every store executes (`Timestamp` descending, then `Id` descending), so a paged query can walk the index instead of sorting the matched rows.
+
+| Legacy index | Replacement |
+|--------------|-------------|
+| `IX_AuditTransactions_Timestamp` | `IX_AuditTransactions_Timestamp_Id` |
+| `IX_AuditTransactions_UserId` | `IX_AuditTransactions_UserId_Timestamp_Id` |
+| `IX_AuditTransactions_CorrelationId` | `IX_AuditTransactions_CorrelationId_Timestamp_Id` |
+| `IX_AuditTransactions_GdprState_Timestamp` | `IX_AuditTransactions_GdprState_Timestamp_Id` |
+
+The work is split across two migrations, in this order:
+
+1. `WidenAuditTransactionQueryIndexes` - creates the four replacements.
+2. `DropLegacyAuditTransactionIndexes` - removes the four legacy indexes.
+
+On an empty or small audit database this is uneventful. On a production-sized one, read the rest of this section before you deploy.
+
+### Before you deploy
+
+- **Run migrations from one process.** EF Core 5 has no migration lock, and PostgreSQL allows only one concurrent index build per table. Two instances racing on startup will collide. Run the migration from a single deployment step or a single instance, not from every replica.
+- **Have free space for the current total index size.** Both index sets exist at once between the two migrations, so plan for roughly double the current secondary index footprint on `AuditTransactions`.
+- **Run the two migrations close together.** While both sets exist, every audit insert maintains eight indexes instead of four. That is a write-throughput cost you pay for as long as you leave the pair half-applied.
+- **The six-hour command timeout is already handled.** `MigrateAuditSqlServerDb()` and `MigrateAuditPostgreSqlDb()` both call `SetCommandTimeout` with six hours before `Database.Migrate()`. The provider default is thirty seconds, which a real index build exceeds. If you run migrations some other way, set the timeout yourself - a build cancelled by a timeout leaves behind an index the migration's own existence guard will then skip forever.
+
+### SQL Server
+
+`ONLINE` is decided at runtime from `SERVERPROPERTY('EngineEdition')`:
+
+| EngineEdition | Edition | Index build |
+|---------------|---------|-------------|
+| 3, 5, 8 | Enterprise, Azure SQL Database, Azure SQL Managed Instance | `ONLINE = ON` |
+| anything else | Standard, Express, and the rest | `OFFLINE` |
+
+> **WARNING.** On an edition that does not support online index builds, the rebuild takes a table lock and **blocks audit writes for its whole duration**. Audit writes are a side effect of your application's own `SaveChanges` calls, so this shows up as application latency, not as an isolated audit problem. Schedule the deployment for a quiet window and size the window against your actual table.
+
+### PostgreSQL
+
+Every index statement uses `CREATE INDEX CONCURRENTLY` / `DROP INDEX CONCURRENTLY`, which **cannot run inside a transaction block**.
+
+> **WARNING.** Do not apply the generated SQL script with `psql -1` (or `psql --single-transaction`). It will fail. Apply these two migrations through `Database.Migrate()`, that is, through `MigrateAuditPostgreSqlDb()`, which is what the `suppressTransaction` flag on each statement is there to support.
+
+`DropLegacyAuditTransactionIndexes` refuses to run unless all four replacement indexes exist **and** are valid. A `CREATE INDEX CONCURRENTLY` that is interrupted leaves an index behind that PostgreSQL marks `indisvalid = false`, and the planner will not use it - dropping the legacy indexes at that point would leave the table with no usable index at all. The migration raises an exception naming the offending index and leaves the legacy indexes in place. To recover, rebuild the named index with `REINDEX INDEX CONCURRENTLY`, or drop it with `DROP INDEX CONCURRENTLY` and re-apply `WidenAuditTransactionQueryIndexes`, then run the drop migration again.
+
+### Pre-creating the indexes yourself
+
+Both migrations are idempotent - each statement is guarded by an existence check. A large installation can therefore build the four replacement indexes by hand, in its own maintenance window and with its own tooling, and let the migration no-op when it later runs.
+
+> **The names must match exactly.** The migrations recognise the replacements by name only. An index with identical columns under a different name will not be seen, the migration will build a duplicate, and on PostgreSQL the drop migration's validity check will still fail.
+
+Use the exact names from the table above.
+
+> **These two migrations write raw SQL against the `audit` schema literally.** Unlike the model-driven migrations, they are not rebuilt from `options.Storage.Schema`. If you moved the audit tables to a custom schema, adapt the statements before applying them.

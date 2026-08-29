@@ -130,6 +130,22 @@ public class AuditController : ControllerBase
 
 You should see an `AuditTransaction` with one or more `AuditEntry` records, each capturing the entity name, the action (Create/Update/Delete), the primary key, and old/new property values.
 
+Paging is bounded, and the same bounds apply to every storage backend:
+
+| Requested `Take` | What you get |
+|------------------|--------------|
+| 1 to 500 | That many records |
+| Above 500 | Capped at 500, and the store logs a warning |
+| 0 | An empty result, returned without touching the store |
+| Negative | Normalised to the default of 10 |
+
+A negative `Skip` normalises to 0.
+
+> **WARNING - a short page does not mean there are no more records.**
+>
+> If you asked for 1000 and got 500, that is the cap, not the end of the data. Page with `Skip` and stop
+> when a page comes back empty, not when a page comes back shorter than you asked for.
+
 ---
 
 ## What got wired up?
@@ -141,8 +157,26 @@ Here's a quick summary of what those five registration calls did behind the scen
 | `AddAuditTrail(...)` | `AuditTrailOptions` (singleton), `GdprPolicyRegistry` + `GdprProcessor` (singleton), `AuditPipeline` (scoped), `IAuditScopeContext` (scoped), default resolvers |
 | `AddAuditTrailEfCore()` | `AuditSaveChangesInterceptor` (scoped), `AuditCommandInterceptor` (scoped), `AuditReadService` (scoped) |
 | `AddAuditTrailSqlServer()` | `AuditSqlServerDbContext`, `SqlServerAuditStore` as `IAuditStore` |
-| `AddAuditTrailAspNetCore()` | `IHttpContextAccessor`, `AspNetCoreUserResolver` (replaces default), `AspNetCoreCorrelationProvider` (replaces default) |
+| `AddAuditTrailAspNetCore()` | `IHttpContextAccessor`, `AspNetCoreUserResolver`, `AspNetCoreCorrelationProvider`, `HttpOperationMetadataEnricher`, and the `AuditIdentityResolutionDiagnostic` hosted service |
 | `AddAuditInterceptors(sp)` | Wires both interceptors into your `DbContextOptionsBuilder` |
+
+`AddAuditTrailAspNetCore()` is order-independent. It only takes over the resolver contracts when they are
+empty or still hold the built-in defaults, so a resolver you registered yourself always wins. See
+[ASP.NET Core Integration](ASP.NET-Core-Integration#registration-order).
+
+---
+
+## Good to know before you go further
+
+**Audit columns are length-guarded before the write.** `UserId`, `UserName`, `IpAddress` and `Source` are
+truncated to fit their columns; `CorrelationId` and `TraceId` are dropped to null instead, because a
+truncated correlation ID is worse than none. Either way the guarded field names land in the transaction
+metadata under `__datavigil.oversize`. An over-long value can no longer cost you the whole audit record.
+See [Advanced Topics](Advanced-Topics#transaction-metadata).
+
+**PostgreSQL 13 is the tested minimum.** Older majors are not blocked and are expected to work, but they are
+untested, and PostgreSQL 12 has reached end of life. `MigrateAuditPostgreSqlDb()` reads the server version
+after migrating and logs a warning when it is below 13. See [Storage Providers](Storage-Providers).
 
 ---
 

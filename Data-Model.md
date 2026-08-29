@@ -1,6 +1,6 @@
 # Data Model
 
-This page documents the audit data model — the objects that get persisted and the database schema they map to.
+This page documents the audit data model - the objects that get persisted and the database schema they map to.
 
 ---
 
@@ -21,8 +21,11 @@ The top-level record. One transaction per `SaveChanges` call (or per manual pipe
 | `TraceId` | `string` | Distributed trace ID |
 | `Source` | `string` | Application or service name |
 | `GdprState` | `GdprStorageState` | GDPR processing state of this transaction |
-| `Metadata` | `IDictionary<string, string>` | Custom key-value pairs (serialized as JSON). Always contains the reserved key `__datavigil.user.source` - see [Data provenance](#audit-identity-provenance) |
+| `Metadata` | `IDictionary<string, string>` | Custom key-value pairs (serialized as JSON). Always contains the reserved key `__datavigil.user.source` - see [Data provenance](#audit-identity-provenance). May contain `__datavigil.oversize` - see [Column length guards](#column-length-guards) |
 | `Entries` | `ICollection<AuditEntry>` | The individual entity changes in this transaction |
+
+All six string properties are bounded in storage, and the pipeline brings each value inside its bound before
+the write. See [Column length guards](#column-length-guards) for the limits and what happens on overflow.
 
 ### AuditEntry
 
@@ -70,6 +73,75 @@ least one entry on every transaction, where it was often `NULL` before.
 
 ---
 
+## Column length guards
+
+Every string column on `AuditTransaction` has a bounded length, and the pipeline brings each resolved value
+inside that bound *before* the write. The limits live in one place, `AuditColumnLengths`, which both the EF
+Core mapping and the pre-write guard read from, so the two can never disagree.
+
+| Property | Limit | On overflow |
+|----------|-------|-------------|
+| `UserId` | 256 | Truncated |
+| `UserName` | 256 | Truncated |
+| `IpAddress` | 64 | Truncated |
+| `Source` | 512 | Truncated |
+| `CorrelationId` | 256 | Rejected to `null` |
+| `TraceId` | 256 | Rejected to `null` |
+
+### Why the guard exists
+
+Before the guard, an over-long value simply failed the INSERT. The store returned a failure, the business
+write committed anyway, and the outcome was the worst available one: **the change happened and no audit
+record existed**. The guard trades a degraded audit record for a missing one.
+
+It lives in `AuditPipeline.GuardColumnLength` rather than in the resolvers, because the resolvers are public
+extension points. A guard placed there would be bypassed by any third-party implementation, and the
+over-long value would reach the insert again.
+
+### Why some fields are truncated and others rejected
+
+`UserId`, `UserName`, `IpAddress` and `Source` describe the actor. A truncated actor identifier is still an
+investigative lead. Nulling one turns "wrong actor" into *no* actor, and an unattributed audit record is
+worse than a partially attributed one.
+
+`CorrelationId` and `TraceId` are machine join keys. A truncated key still looks valid and joins to nothing,
+which is false evidence rather than degraded evidence. Rejecting the value to `null` is honest about the
+loss.
+
+### Truncation is surrogate-safe
+
+`AuditColumnValue.TruncateToColumnLength` never cuts between the halves of a surrogate pair. If the
+character at the cut point is a high surrogate, it drops one more character. A lone high surrogate is not
+encodable as valid UTF-8, so on PostgreSQL it either fails the insert or is silently replaced with U+FFFD -
+reintroducing the very failure the guard exists to prevent.
+
+### The `__datavigil.oversize` metadata key
+
+When any field was guarded, the pipeline records the affected property names in `Metadata` under the
+reserved key `__datavigil.oversize` (`AuditMetadataKeys.Oversize`). The value is comma separated with no
+spaces, in the fixed order `UserId,UserName,IpAddress,Source,CorrelationId,TraceId`.
+
+```json
+"Metadata": {
+  "__datavigil.user.source": "HttpContext",
+  "__datavigil.oversize": "UserId,CorrelationId"
+}
+```
+
+Read that record as: the stored `UserId` is the first 256 characters of the real one, and `CorrelationId` is
+`null` because the real value did not fit.
+
+When nothing was guarded, the key is **removed** rather than left alone. `Metadata` is public and
+consumer-writable, so a clean record must not be able to carry a truncation marker it did not earn, whether
+the marker came from a consumer or from an earlier pass over the same dictionary.
+
+The pipeline also logs each guard, without ever logging the values themselves - only the field names and the
+observed length against the column maximum. Truncated actor attributes on an `HttpContext` actor log at
+Debug, since an over-long claim is a plausible client condition. Everything else logs at Warning: a guarded
+join key, or an over-long actor value from a resolver that is expected to control its own output.
+
+---
+
 ## Database schema (SQL Server / PostgreSQL)
 
 All tables use the configured schema (default: `audit`).
@@ -80,20 +152,37 @@ All tables use the configured schema (default: `audit`).
 CREATE TABLE [audit].[AuditTransactions] (
     [Id]            UNIQUEIDENTIFIER   NOT NULL  PRIMARY KEY,
     [Timestamp]     DATETIMEOFFSET     NOT NULL,
-    [UserId]        NVARCHAR(MAX)      NULL,
-    [UserName]      NVARCHAR(MAX)      NULL,
-    [IpAddress]     NVARCHAR(MAX)      NULL,
-    [CorrelationId] NVARCHAR(MAX)      NULL,
-    [TraceId]       NVARCHAR(MAX)      NULL,
-    [Source]        NVARCHAR(MAX)      NULL,
+    [UserId]        NVARCHAR(256)      NULL,
+    [UserName]      NVARCHAR(256)      NULL,
+    [IpAddress]     NVARCHAR(64)       NULL,
+    [CorrelationId] NVARCHAR(256)      NULL,
+    [TraceId]       NVARCHAR(256)      NULL,
+    [Source]        NVARCHAR(512)      NULL,
     [GdprState]     INT                NOT NULL  DEFAULT 0,
     [Metadata]      NVARCHAR(MAX)      NULL      -- JSON
 );
 
-CREATE INDEX [IX_AuditTransactions_Timestamp]     ON [audit].[AuditTransactions] ([Timestamp]);
-CREATE INDEX [IX_AuditTransactions_UserId]        ON [audit].[AuditTransactions] ([UserId]);
-CREATE INDEX [IX_AuditTransactions_CorrelationId] ON [audit].[AuditTransactions] ([CorrelationId]);
+CREATE INDEX [IX_AuditTransactions_Timestamp_Id]
+    ON [audit].[AuditTransactions] ([Timestamp], [Id]);
+CREATE INDEX [IX_AuditTransactions_UserId_Timestamp_Id]
+    ON [audit].[AuditTransactions] ([UserId], [Timestamp], [Id]);
+CREATE INDEX [IX_AuditTransactions_CorrelationId_Timestamp_Id]
+    ON [audit].[AuditTransactions] ([CorrelationId], [Timestamp], [Id]);
+CREATE INDEX [IX_AuditTransactions_GdprState_Timestamp_Id]
+    ON [audit].[AuditTransactions] ([GdprState], [Timestamp], [Id]);
 ```
+
+The column lengths are the ones in `AuditColumnLengths` - the mapping and the pre-write guard read the same
+constants.
+
+Every index is a composite ending in `Id`. Queries filter on one of the four leading columns and then order
+by `Timestamp` descending with `Id` as the tie-break, so this shape lets the server satisfy the filter, the
+sort and the paging key from the index alone. `Id` matters because `Timestamp` is not unique: without it,
+two rows sharing a timestamp can straddle a page boundary and be returned twice or skipped.
+
+The earlier single-column indexes (`IX_AuditTransactions_Timestamp`, `_UserId`, `_CorrelationId`, and
+`IX_AuditTransactions_GdprState_Timestamp`) are dropped by migration. The new indexes are created first, in
+a separate migration, so a rollback never leaves the table unindexed.
 
 ### audit.AuditEntries
 
@@ -102,9 +191,9 @@ CREATE TABLE [audit].[AuditEntries] (
     [Id]             UNIQUEIDENTIFIER   NOT NULL  PRIMARY KEY,
     [TransactionId]  UNIQUEIDENTIFIER   NOT NULL,
     [Action]         INT                NOT NULL,
-    [EntityName]     NVARCHAR(MAX)      NULL,
-    [EntityId]       NVARCHAR(MAX)      NULL,
-    [EntityTypeName] NVARCHAR(MAX)      NULL,
+    [EntityName]     NVARCHAR(256)      NULL,
+    [EntityId]       NVARCHAR(256)      NULL,
+    [EntityTypeName] NVARCHAR(512)      NULL,
 
     CONSTRAINT [FK_AuditEntries_AuditTransactions_TransactionId]
         FOREIGN KEY ([TransactionId])
@@ -112,9 +201,12 @@ CREATE TABLE [audit].[AuditEntries] (
         ON DELETE CASCADE
 );
 
-CREATE INDEX [IX_AuditEntries_TransactionId] ON [audit].[AuditEntries] ([TransactionId]);
-CREATE INDEX [IX_AuditEntries_EntityName]    ON [audit].[AuditEntries] ([EntityName]);
+CREATE INDEX [IX_AuditEntries_TransactionId] ON [audit].[AuditEntries] ([TransactionId], [Action]);
+CREATE INDEX [IX_AuditEntries_EntityName]    ON [audit].[AuditEntries] ([EntityName], [Action]);
 ```
+
+Both entry indexes carry `Action` as a second column so that filtering by action does not fall back to a
+lookup. The index names are unchanged from the single-column versions.
 
 ### audit.AuditEntryProperties
 
@@ -122,8 +214,8 @@ CREATE INDEX [IX_AuditEntries_EntityName]    ON [audit].[AuditEntries] ([EntityN
 CREATE TABLE [audit].[AuditEntryProperties] (
     [Id]            UNIQUEIDENTIFIER   NOT NULL  PRIMARY KEY  DEFAULT NEWSEQUENTIALID(),
     [AuditEntryId]  UNIQUEIDENTIFIER   NOT NULL,
-    [PropertyName]  NVARCHAR(MAX)      NULL,
-    [PropertyType]  NVARCHAR(MAX)      NULL,
+    [PropertyName]  NVARCHAR(256)      NULL,
+    [PropertyType]  NVARCHAR(256)      NULL,
     [OldValue]      NVARCHAR(MAX)      NULL,
     [NewValue]      NVARCHAR(MAX)      NULL,
 
