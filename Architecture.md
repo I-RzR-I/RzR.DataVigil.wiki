@@ -10,19 +10,18 @@ This page explains how the DataVigil packages relate to each other and how data 
 RzR.DataVigil.Abstractions          (interfaces, enums, models)
         │
         ▼
-RzR.DataVigil.Core                  (pipeline, GDPR, options, resolvers)
+RzR.DataVigil.Core                  (pipeline, GDPR, options, resolvers, AuditValueFormatter)
         │
-   ┌────┼──────────────┐
-   │    │              │
-   ▼    ▼              ▼
-EFCore  AspNetCore    Storage.File
+   ┌────┼──────────────┬───────────────┐
+   │    │              │               │
+   ▼    ▼              ▼               ▼
+EFCore  AspNetCore    Storage.File    Storage.EfMongoDb
    │
    ├── Storage.EfSqlServer
-   ├── Storage.EfPostgreSql
-   └── Storage.EfMongoDb
+   └── Storage.EfPostgreSql
 ```
 
-Everything depends on **Core**, which pulls in **Abstractions** transitively. The EF-based storage packages reference **EFCore** for the shared `AuditDbContextBase`. The file storage provider talks directly to Core since it doesn't use Entity Framework at all.
+Everything depends on **Core**, which pulls in **Abstractions** transitively. The two relational storage packages reference **EFCore** for the shared `AuditDbContextBase`. The MongoDB package does not - it references Core only and ships its own `AuditMongoDbContext : DbContext`. The file storage provider talks directly to Core since it doesn't use Entity Framework at all.
 
 **AspNetCore** is completely optional. It exists to resolve user identity and correlation IDs from `HttpContext`. Without it, the library falls back to `Thread.CurrentPrincipal` and `System.Diagnostics.Activity`.
 
@@ -50,10 +49,18 @@ Here's what happens when your application calls `SaveChangesAsync()` on an inter
         │
         ├── ChangeTrackerEntryBuilder.Build() for each entry
         │     - Create: all current values (OldValue = null)
-        │     - Update: only changed properties (old != new)
+        │     - Update: only properties whose model values differ, compared
+        │       before formatting (EF ValueComparer, then SequenceEqual for
+        │       byte[], then Equals)
         │     - Delete: all original values (NewValue = null)
         │     - Extracts primary key (single or composite)
-        │     - Removes excluded fields (IAuditableEntity.GetExcludedFields())
+        │     - Skips excluded fields (IAuditableEntity.GetExcludedFields())
+        │     - Records each value: enum -> member name; otherwise the EF
+        │       ValueConverter runs first and AuditValueFormatter.Format takes
+        │       the provider value (ToString() for simple types, "byte[N]",
+        │       JSON for anything that does not override ToString())
+        │     - Records the key the same way through FormatKey: byte[] -> hex,
+        │       composite parts joined with ","
         │
         ▼
   Transaction stashed per DbContext, then the real database write runs
@@ -72,6 +79,7 @@ Here's what happens when your application calls `SaveChangesAsync()` on an inter
         │       UserId, UserName, IpAddress   <- IAuditUserResolver
         │       Source                        <- IAuditSourceResolver
         │       CorrelationId, TraceId        <- IAuditCorrelationProvider
+        │       Metadata[...]                 <- every registered IAuditMetadataEnricher
         │       Metadata["__datavigil.user.source"] <- how the actor was resolved
         │
         ├── 2. Guards column lengths (AuditColumnValue.TruncateToColumnLength):
@@ -102,6 +110,8 @@ Audit records are persisted *after* the database write has succeeded, not before
 
 If the audit pipeline itself fails, the business write still stands; the failure is logged as a warning rather than propagated.
 
+The Build step above is the short version of what ends up in `OldValue`, `NewValue` and `EntityId`. The full precedence, the 8000-character budget on generated JSON and the `[unrecordable: ...]` markers are on [How values are recorded](EF-Core-Integration#how-values-are-recorded).
+
 ### One truncation rule, shared by two paths
 
 The pipeline brings resolved values within their storage column length before persisting, rather than leaving it to the store. The guard sits in the pipeline because resolvers are public extension points: a third-party `IAuditUserResolver` returning an over-long value would bypass a guard placed in the resolver layer, and the over-long value would fail the insert and lose the entire audit record.
@@ -115,11 +125,13 @@ These two are bound by a correctness invariant. A stored `UserId` was truncated 
 
 The helper also never splits a surrogate pair. A lone high surrogate is not encodable as valid UTF-8; on PostgreSQL it either fails the insert or is silently replaced with U+FFFD, which would reintroduce the failure the truncation exists to prevent, and would make the two paths disagree.
 
+The rule covers the six `AuditTransactions` columns and nothing else. Property values are not guarded: `OldValue` and `NewValue` are `nvarchar(max)` / `text`, and the only cap on them is the 8000-character budget on JSON the library generates itself, which ends a cut value with a marker rather than dropping it. `EntityId` is `nvarchar(256)` and has no guard at all - a formatted key longer than that fails the insert.
+
 ---
 
 ## Read Audit Flow (SELECT)
 
-Read auditing is opt-in. There are two mechanisms, one for relational databases and one for MongoDB.
+Read auditing is opt-in. There are two mechanisms, one for relational databases and one for MongoDB, and they differ in when the record is written.
 
 ### Relational (SQL Server, PostgreSQL)
 
@@ -129,18 +141,20 @@ The `AuditCommandInterceptor` hooks into `ReaderExecutedAsync`. After a SELECT c
 2. Resolves each table to an `IEntityType` via EF Core metadata
 3. Skips anything that doesn't implement `IAuditable`
 4. Extracts entity IDs from WHERE clause parameters
-5. Optionally captures column names and values
-6. Adds `AuditEntry` objects to the scoped `AuditReadCollector`
+5. Optionally captures column names (never values)
+6. Wraps the entries in one `AuditTransaction` and hands it to `AuditPipeline.ProcessAsync()` before the command returns
+
+There is no collector on this path. Every SELECT is its own transaction, written immediately.
 
 ### MongoDB
 
-MongoDB doesn't go through `DbCommand`, so it uses an `AuditMaterializationInterceptor` (implements `IMaterializationInterceptor`). This fires every time EF Core materializes an entity instance. If the entity is `IAuditable`, a read entry gets collected.
+MongoDB doesn't go through `DbCommand`, so it uses an `AuditMaterializationInterceptor` (implements `IMaterializationInterceptor`). This fires every time EF Core materializes an entity instance. If the entity is `IAuditable`, a read entry goes into the scoped `AuditReadCollector`, which `AddAuditTrailMongoDb()` registers along with the interceptor.
 
-### Flushing
+### Flushing (MongoDB only)
 
-In ASP.NET Core, the `UseAuditReadFlush()` middleware runs after the response completes. It grabs the `AuditReadCollector` from DI, wraps all collected entries into a single `AuditTransaction`, and sends it through `AuditPipeline.ProcessAsync()`.
+In ASP.NET Core, the `UseAuditReadFlush()` middleware runs after the response completes. It takes the `AuditReadCollector` from the request scope, wraps everything it collected into a single `AuditTransaction`, and sends it through `AuditPipeline.ProcessAsync()`. On SQL Server and PostgreSQL the collector is never registered, so the middleware finds nothing and does nothing - harmless, but not needed.
 
-In non-web scenarios, you'd flush manually or use `AuditReadService.LogReadAsync()`.
+In non-web scenarios, you'd flush the collector yourself or use `AuditReadService.LogReadAsync()`.
 
 ---
 
@@ -191,18 +205,19 @@ Storage policies are irreversible. The raw data is gone after transformation. Re
 ```
 
 Internally, `AddAuditTrail` calls `AuditTrailBuilder.Build()` which registers:
-- `AuditTrailOptions` as singleton
+- `AuditTrailOptions`, `EfCoreAuditOptions` and `StorageOptions` as singletons
 - `GdprPolicyRegistry` and `GdprProcessor` as singletons
 - `AuditPipeline` as scoped (one per request/scope)
 - `IAuditScopeContext` as scoped
 - Default resolvers (replaced if you call `UseUserResolver<T>()` or `UseSourceResolver<T>()`, or by AspNetCore)
+- `IAuditCorrelationProvider` -> `DefaultCorrelationProvider`, scoped, via `TryAdd` - a provider you registered before `AddAuditTrail()` stays
 
 ---
 
 ## Threading and Scope Model
 
 - **`AuditPipeline`** is scoped - each HTTP request or DI scope gets its own instance
-- **`AuditReadCollector`** is scoped - read entries accumulate per-request, then flush
+- **`AuditReadCollector`** is scoped and registered only by `AddAuditTrailMongoDb()` - read entries accumulate per-request, then flush
 - **`IAuditScopeContext`** is scoped - allows setting user identity for non-web scenarios
 - **`GdprProcessor`** and **`GdprPolicyRegistry`** are singletons - GDPR rules don't change at runtime
 - **`FileAuditStore`** uses `lock` for thread-safe file writes

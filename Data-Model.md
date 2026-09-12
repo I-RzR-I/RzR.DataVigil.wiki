@@ -37,7 +37,7 @@ One entry per entity that was changed (or read) within the transaction.
 | `TransactionId` | `Guid` | FK to parent transaction |
 | `Action` | `AuditAction` | `Create` (1), `Read` (2), `Update` (3), `Delete` (4) |
 | `EntityName` | `string` | Entity class name (e.g., `"Order"`) |
-| `EntityId` | `string` | Primary key value(s). Composite keys joined with `_` |
+| `EntityId` | `string` | Primary key value(s), converter applied. `byte[]` keys as lowercase hex, composite keys joined with `,`, a `null` part as `null`. See [How values are recorded](EF-Core-Integration#how-values-are-recorded) |
 | `EntityTypeName` | `string` | Full CLR type name |
 | `Properties` | `ICollection<AuditEntryProperty>` | Property-level changes |
 
@@ -49,8 +49,12 @@ One property per field that changed (or was captured for reads).
 |----------|------|-------------|
 | `PropertyName` | `string` | Property/column name |
 | `PropertyType` | `string` | CLR type name (e.g., `"System.String"`) |
-| `OldValue` | `string` | Previous value (null for Create) |
-| `NewValue` | `string` | New value (null for Delete) |
+| `OldValue` | `string` | Previous value, formatted (null for Create) |
+| `NewValue` | `string` | New value, formatted (null for Delete) |
+
+Both value columns hold the formatted form of the property, not a plain `ToString()`. The full precedence is in [How values are recorded](EF-Core-Integration#how-values-are-recorded); the short version is that enums record their name, converter-mapped properties record the provider value, a `byte[]` records `byte[N]`, and collections and complex types record JSON.
+
+The column is `NVARCHAR(MAX)` (`text` on PostgreSQL) and is not the limit on what fits. The only cap is the 8000-character budget on JSON the library generates itself: past it the JSON is cut and ends with `...[truncated, full length N, sha256 <16 hex>]`. A long `string` property is stored whole. A value reading `[unrecordable: converter threw <ExceptionType>]` or `[unrecordable: <ExceptionType>]` is deliberate - read it as "this value was not recorded".
 
 ---
 
@@ -144,7 +148,7 @@ join key, or an over-long actor value from a resolver that is expected to contro
 
 ## Database schema (SQL Server / PostgreSQL)
 
-All tables use the configured schema (default: `audit`).
+All tables live in the `audit` schema. The packaged migrations do not follow `options.Storage.Schema`; see [Advanced Topics](Advanced-Topics#schema-configuration-sql-server--postgresql).
 
 ### audit.AuditTransactions
 
@@ -208,6 +212,10 @@ CREATE INDEX [IX_AuditEntries_EntityName]    ON [audit].[AuditEntries] ([EntityN
 Both entry indexes carry `Action` as a second column so that filtering by action does not fall back to a
 lookup. The index names are unchanged from the single-column versions.
 
+`EntityId` has no pre-write guard. The 256 limit is real, and a formatted key longer than that - a wide
+composite key, or a key type that serialises to JSON - fails the insert. The [column length guards](#column-length-guards)
+cover the transaction columns only.
+
 ### audit.AuditEntryProperties
 
 ```sql
@@ -231,6 +239,35 @@ CREATE INDEX [IX_AuditEntryProperties_AuditEntryId] ON [audit].[AuditEntryProper
 ### Cascade deletes
 
 Deleting an `AuditTransaction` cascades to its `AuditEntries`, and deleting an `AuditEntry` cascades to its `AuditEntryProperties`. This means `PurgeBeforeAsync` only needs to delete transactions - entries and properties go with them.
+
+### Reference tables
+
+`MigrateAuditSqlServerDb()` and `MigrateAuditPostgreSqlDb()` also create four reference tables and seed them,
+one row per enum member. They exist so that a report or a query written in SQL can join an integer column
+to a readable name without the C# enum to hand. The audit tables carry no foreign keys to them, and no
+store queries them - `AuditDbContextBase` exposes each as a `DbSet`, nothing more.
+
+| Table | Seeded from | Rows |
+|-------|-------------|------|
+| `audit.RefAuditActions` | `AuditAction` | `Create`, `Read`, `Update`, `Delete` |
+| `audit.RefAuditUserSources` | `AuditUserSource` | `Unspecified`, `Unresolved`, `Anonymous`, `ScopeContext`, `HttpContext`, `ThreadPrincipal` |
+| `audit.RefGdprFieldActions` | `GdprFieldAction` | `Exclude`, `Mask`, `Anonymize`, `Hash`, `Custom` |
+| `audit.RefGdprStorageStates` | `GdprStorageState` | `Original`, `PartiallyProcessed`, `FullyAnonymized`, `Erased` |
+
+All four share one shape:
+
+```sql
+CREATE TABLE [audit].[RefAuditActions] (
+    [Id]          INT             NOT NULL  PRIMARY KEY,
+    [Name]        NVARCHAR(64)    NOT NULL,
+    [Description] NVARCHAR(512)   NULL
+);
+
+CREATE UNIQUE INDEX [IX_RefAuditActions_Name] ON [audit].[RefAuditActions] ([Name]);
+```
+
+`Id` is the enum's numeric value, so `AuditEntries.Action = 3` joins to `Update` and `AuditTransactions.GdprState = 3`
+joins to `Erased`. The unique index on `Name` is `IX_<Table>_Name` for each table.
 
 ---
 

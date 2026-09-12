@@ -136,6 +136,40 @@ In an ASP.NET Core context, the pipeline will still pick up user identity from `
 
 ---
 
+## Recorded values and converters
+
+The interceptor decides what goes into `OldValue` and `NewValue` by a fixed precedence, described once on [How values are recorded](EF-Core-Integration#how-values-are-recorded). Two consequences of it belong on this page.
+
+A property with an EF `ValueConverter` records the provider value, not the CLR value. An encrypting converter records ciphertext. A converter that throws records `[unrecordable: converter threw <ExceptionType>]` - read it as "this value was not recorded".
+
+A collection, owned type or value object is recorded as one audit property holding JSON. GDPR rules match the recorded property name, so a rule has to target the container (`c => c.Profile`), not a member inside it - `c => c.Profile.Email` compiles and matches nothing. [GDPR Compliance](GDPR-Compliance#rules-match-the-recorded-property-name-not-fields-inside-a-value) has the details.
+
+`AuditValueFormatter.Format` and `AuditValueFormatter.FormatKey` are public in `RzR.DataVigil.Core.Helpers`. When you build entries by hand, as in the examples above, pass your values through them and the record has the same shape the interceptor would have produced:
+
+```csharp
+new AuditEntry
+{
+    Id = Guid.NewGuid(),
+    EntityName = "Customer",
+    EntityId = AuditValueFormatter.FormatKey(customer.Id),   // Guid -> "3f2504e0-...", byte[] -> lowercase hex
+    Action = AuditAction.Update,
+    Properties = new List<AuditEntryProperty>
+    {
+        new AuditEntryProperty
+        {
+            PropertyName = "Address",
+            PropertyType = "MyApp.Address",
+            OldValue = AuditValueFormatter.Format(before.Address),   // JSON, capped at 8000 characters
+            NewValue = AuditValueFormatter.Format(customer.Address)
+        }
+    }
+}
+```
+
+Neither method applies an EF value converter. On the interceptor path the converter runs first and the formatter sees the provider value; when you call the formatter yourself, convert first if you want the same result.
+
+---
+
 ## Custom resolvers
 
 ### User resolver
@@ -203,9 +237,11 @@ services.AddScoped<IAuditCorrelationProvider, MyCorrelationProvider>();
 | Resolver | Without AspNetCore | With AspNetCore |
 |----------|-------------------|-----------------|
 | User | `IAuditScopeContext` -> `Thread.CurrentPrincipal` -> anonymous | `IAuditScopeContext` -> `HttpContext.User` |
-| Correlation | `Activity.Current?.Id` | `X-Correlation-Id` -> `X-Request-Id` -> `Activity.Current?.Id` |
-| Trace | `Activity.Current?.TraceId` | `HttpContext.TraceIdentifier` -> `Activity.Current?.TraceId` |
+| Correlation | `IAuditScopeContext` -> `Activity.Current.TraceId` | `IAuditScopeContext` -> `X-Correlation-Id` -> `X-Request-Id` -> `HttpContext.TraceIdentifier` -> `Activity.Current.TraceId` |
+| Trace | `Activity.Current.TraceId` | `Activity.Current.TraceId` |
 | Source | `"Unknown"` | `"Unknown"` (override recommended) |
+
+`Activity.Current.TraceId` is the 32-character lowercase W3C trace ID, never `Activity.Current.Id`. `HttpContext.TraceIdentifier` is a per-request identifier rather than a distributed trace ID, so it feeds the correlation chain and not the trace one. Every correlation candidate is validated before it is accepted; [ASP.NET Core Integration](ASP.NET-Core-Integration#correlation-and-trace-ids) has the rules.
 
 ---
 
@@ -321,19 +357,21 @@ var transaction = new AuditTransaction
 
 In EF-backed storage, the `Metadata` dictionary is serialized as JSON in a single column.
 
-> **Reserved key.** DataVigil writes `__datavigil.user.source` into `Metadata` on every transaction, recording how the actor was resolved. The pipeline overwrites that key unconditionally, so do not use it for your own data. Any key not starting with `__datavigil.` is yours.
+> **Reserved keys.** Everything under the `__datavigil.` prefix belongs to the library. Four keys exist today: `__datavigil.user.source` (how the actor was resolved, written on every transaction and overwritten unconditionally), `__datavigil.http.method` and `__datavigil.http.route` (stamped by the ASP.NET Core package), and `__datavigil.oversize` (the names of any column-guarded fields). Do not use them for your own data. Any key outside that prefix is yours.
 
 ---
 
 ## Schema configuration (SQL Server / PostgreSQL)
 
-By default, audit tables are created under the `audit` schema. Change it if needed:
+By default, audit tables live under the `audit` schema. `options.Storage.Schema` changes the schema the runtime model uses:
 
 ```csharp
 options.Storage.Schema = "my_audit_schema";
 ```
 
-This affects all three tables (`AuditTransactions`, `AuditEntries`, `AuditEntryProperties`). Make sure to set it *before* running migrations.
+It does not change the packaged migrations. Every migration shipped in the SQL Server and PostgreSQL packages names the `audit` schema literally, so `MigrateAuditSqlServerDb()` and `MigrateAuditPostgreSqlDb()` build all seven tables in `audit` whatever you set. The model then queries `my_audit_schema.AuditTransactions`, which does not exist, and every audit write fails - logged as a warning, the business write itself unaffected, nothing recorded.
+
+If the tables have to live somewhere other than `audit`, either author your own migrations against the custom schema and apply those instead of the packaged ones, or run `Migrate()` once and move the seven tables, with their indexes and foreign keys, into the custom schema before the application starts writing. Leaving `Schema` at its default is the only path the packaged migrations support.
 
 ---
 
@@ -389,4 +427,4 @@ Both migrations are idempotent - each statement is guarded by an existence check
 
 Use the exact names from the table above.
 
-> **These two migrations write raw SQL against the `audit` schema literally.** Unlike the model-driven migrations, they are not rebuilt from `options.Storage.Schema`. If you moved the audit tables to a custom schema, adapt the statements before applying them.
+> **These two migrations write raw SQL against the `audit` schema literally.** Like every packaged migration, they are not rebuilt from `options.Storage.Schema`. If you moved the audit tables to a custom schema, adapt the statements before applying them.

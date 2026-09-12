@@ -29,18 +29,40 @@ builder.Services.AddAuditTrail(options =>
 | Action | Method | What happens | Example |
 |--------|--------|-------------|---------|
 | Exclude | `ExcludeOnStorage(field)` | Property removed from the audit entry entirely | `CreditCard` property is gone |
-| Mask | `MaskOnStorage(field)` | First char + asterisks + last char, preserving the original length. Values of 2 characters or fewer become `***` | `"alice@mail.com"` -> `"a************m"` |
+| Mask | `MaskOnStorage(field)` | First char + asterisks + last char. Values of 5 characters or more keep their length; 3-4 character values get three asterisks and grow to 5; 2 characters or fewer become `***` | `"alice@mail.com"` -> `"a************m"` |
 | Anonymize | `AnonymizeOnStorage(field)` | Replaced with a fixed marker | `"Alice Smith"` -> `"[ANONYMIZED]"` |
 | Hash | `HashOnStorage(field)` | SHA-256 hex digest (64 characters) | `"123-45-6789"` -> `"a1b2c3...f6"` |
 | Custom | `TransformOnStorage(field, func)` | Your own `Func<string, string>` | Whatever you write |
 
 Null values are never transformed. If the field value is null going in, it stays null.
 
+A property mapped through an EF `ValueConverter` is transformed after conversion, on the provider value, because that is what the audit trail records. Masking an encrypted `Email` masks the ciphertext, not the address. `HashOnStorage` under a converter that is not deterministic - one that picks a fresh IV on every write - no longer gives you a stable digest, so the hash cannot correlate one subject across records; use `Exclude` or `Anonymize` on those properties instead. Ciphertext is still personal data for as long as the key exists, so a converter is not a substitute for a rule. See [EF Core Integration](EF-Core-Integration#how-values-are-recorded) for the full recording precedence.
+
+### Rules match the recorded property name, not fields inside a value
+
+A rule matches when its name equals the `PropertyName` on the audit entry, compared ordinally - exact case, no paths. The name is the last member of the expression you hand to the builder, so `c => c.Email` yields a rule named `Email`.
+
+That matters for anything the interceptor records as JSON. A complex, owned or collection property is one audit property whose value is the whole document; there is no separate property for the fields inside it. So the rule has to sit on the container:
+
+```csharp
+options.Gdpr.ForEntity<Customer>(e =>
+{
+    e.MaskOnStorage(c => c.Profile.Email);   // compiles, yields a rule named "Email", matches nothing
+    e.MaskOnStorage(c => c.Profile);         // matches "Profile" and masks the whole JSON document
+});
+```
+
+The rule then applies to the document as one string. `Mask` turns `{"Email":"alice@mail.com"}` into `{` + asterisks + `}`, `Hash` hashes the JSON, `Exclude` drops the property from the entry, `Anonymize` replaces it with `[ANONYMIZED]`. Retrieval rules resolve names the same way.
+
+An unmatched rule is not reported anywhere. If a rule seems to do nothing, open a real record and compare its `PropertyName` list with the names you configured. A transaction whose `GdprState` is still `Original` when you expected a rule to fire is the usual symptom.
+
 ### How the processor works
 
 `GdprProcessor.ApplyStoragePolicies(AuditEntry)` iterates through each property on the entry, checks if there's a matching storage rule in the `GdprPolicyRegistry`, and applies the transformation. For `Exclude`, the property is removed from the collection entirely. For everything else, the `OldValue` and `NewValue` are both transformed.
 
 The method returns a tuple: `(AuditEntry entry, bool applied, bool fullyAnonymized)`. The `fullyAnonymized` flag is true only when every applied rule is either `Anonymize` or `Exclude`. If any `Mask`, `Hash`, or `Custom` rule was used, it's false. This is how the pipeline decides whether to set `GdprStorageState.FullyAnonymized` vs `PartiallyProcessed`.
+
+Three values the interceptor writes are markers rather than data: `[unrecordable: converter threw <ExceptionType>]` when a converter failed, `[unrecordable: <ExceptionType>]` when JSON serialisation failed, and a JSON document cut at 8000 characters that ends in `...[truncated, full length N, sha256 <16 hex>]`. The processor does not know they are markers. `Mask`, `Hash` and `Custom` transform them like any other text; `Exclude` and `Anonymize` remove them. Read an `[unrecordable]` marker as "this value was not recorded". A truncated document is recorded up to the cut.
 
 ---
 
@@ -122,7 +144,7 @@ options.Gdpr.ForEntity<Order>(e =>
 With this configuration:
 - The raw email is *never* stored (only the masked version `"a************m"`)
 - When an Admin queries, they see `"a************m"` (the stored masked value)
-- When a non-Admin queries, they see `"a************m"` masked again -> `"a************m"` (re-masking an already-masked value of 3+ characters is a no-op)
+- When a non-Admin queries, they see `"a************m"` masked again -> `"a************m"` (re-masking an already-masked value of 5+ characters is a no-op)
 
 This matters more with different action types. For example, you might hash on storage but anonymize on retrieval for non-privileged users - so they see `[ANONYMIZED]` instead of the hash.
 
@@ -163,7 +185,7 @@ This walks through every `AuditTransaction` where `UserId == "user-123"` and rep
 | `IpAddress` | `"192.168.1.42"` | `"[ERASED]"` |
 | `GdprState` | whatever it was | `Erased` |
 
-The audit entries themselves (entity changes, timestamps, actions) remain intact. You keep the structural audit trail for compliance, but the person behind the actions can no longer be identified.
+The three identity fields become `[ERASED]` even when they were null. Nothing else is touched. Entity changes, timestamps, actions, `EntityId` and `Metadata` stay as written, and so do `OldValue` and `NewValue`. That last point matters: if the subject's own entity was audited - their `Customer` row, say - whatever personal data sat in those payloads is still there unless a storage rule transformed it at write time. Erasure removes the actor's identity from the transaction; covering the payloads is the job of your storage rules, not of `AnonymizeByUserAsync`.
 
 ### Over-long user identifiers
 

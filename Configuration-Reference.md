@@ -2,7 +2,7 @@
 
 Every configurable option lives under `AuditTrailOptions`, which you set up inside `AddAuditTrail(options => { ... })`. This page documents all of them.
 
-Two sets of fixed constants also shape what the library stores and returns: [AuditQueryLimits](#auditquerylimits) and [AuditColumnLengths](#auditcolumnlengths). You cannot change them, but you need their values to use the library correctly.
+Three sets of fixed constants also shape what the library stores and returns: [AuditQueryLimits](#auditquerylimits), [AuditColumnLengths](#auditcolumnlengths) and [AuditValueFormatter.MaxJsonValueLength](#auditvalueformattermaxjsonvaluelength). You cannot change them, but you need their values to use the library correctly.
 
 ---
 
@@ -70,6 +70,7 @@ options.EfCore
 | `ContextTypes` | `IList<Type>` | empty | (internal) Registered DbContext types |
 | `IncludeReadsEnabled` | `bool` | `false` | Whether read auditing is active |
 | `IncludeReadPropertiesEnabled` | `bool` | `false` | Whether to capture read property names |
+| `IncludeReadPropertiesValueEnabled` | `bool` | `false` | Reserved. Always `false` in this release; no method sets it. Read entries carry property names and a formatted `EntityId`, never property values |
 
 ---
 
@@ -96,9 +97,11 @@ options.Storage.UseFile("/var/audit-logs");
 | `ConnectionString` | `string` | `null` | Database connection string (SQL Server, PostgreSQL, MongoDB) |
 | `DatabaseName` | `string` | `null` | MongoDB database name |
 | `FilePath` | `string` | `null` | Directory path for JSON file storage |
-| `Schema` | `string` | `"audit"` | Database schema for SQL Server / PostgreSQL tables |
+| `Schema` | `string` | `"audit"` | Schema the runtime model uses for SQL Server / PostgreSQL tables. The packaged migrations hard-code `audit`, so changing this needs your own migrations - see [Advanced Topics](Advanced-Topics#schema-configuration-sql-server--postgresql) |
 | `RetentionDays` | `int?` | `null` | If set, records older than this many days can be purged |
 | `ThrowOnUnsupportedPostgreSqlVersion` | `bool` | `false` | Fail startup instead of warning when the PostgreSQL server is older than the tested minimum. PostgreSQL only, the other providers ignore it. |
+
+The four `Use*` methods are extension methods, each defined in its own storage package rather than on `StorageOptions`. `UseSqlServer` needs `RzR.DataVigil.Storage.EfSqlServer` referenced, `UsePostgreSql` needs `Storage.EfPostgreSql`, `UseMongoDb` needs `Storage.EfMongoDb` and `UseFile` needs `Storage.File`; without the package the call does not compile. `WithRetention` is a member of `StorageOptions` itself.
 
 | Method | What it does |
 |--------|-------------|
@@ -165,7 +168,7 @@ options.Gdpr.ForEntity<Customer>(entity =>
 | Method | Result |
 |--------|--------|
 | `ExcludeOnStorage(field)` | Property removed from audit entry entirely |
-| `MaskOnStorage(field)` | `"alice@mail.com"` -> `"a************m"` (length preserved) |
+| `MaskOnStorage(field)` | `"alice@mail.com"` -> `"a************m"`. Values of 5+ characters keep their length; shorter ones do not (see [GDPR Compliance](GDPR-Compliance#available-actions)) |
 | `AnonymizeOnStorage(field)` | Replaced with `"[ANONYMIZED]"` |
 | `HashOnStorage(field)` | SHA-256 hex digest (64 characters) |
 | `TransformOnStorage(field, Func<string,string>)` | Your custom transformation function |
@@ -244,6 +247,18 @@ Either way the transaction is still written, and the guard leaves a trail:
 - The field names and their sizes are logged.
 
 If you see that metadata key appearing, the usual cause is a custom `IAuditUserResolver` or `IAuditSourceResolver` returning something larger than expected.
+
+---
+
+## AuditValueFormatter.MaxJsonValueLength
+
+`RzR.DataVigil.Core.Helpers.AuditValueFormatter.MaxJsonValueLength`, fixed at `8000`. It caps the JSON the library generates for a complex property value - a collection, an owned type, a value object, anything whose type does not override `ToString()` - on its way into `OldValue` or `NewValue`.
+
+It caps nothing else. A 50 KB `string` property is stored in full; the columns are `nvarchar(max)` / `text` and are not the limit. JSON generated for `EntityId` is never cut either, and a formatted key longer than 256 characters then fails the insert.
+
+When generated JSON runs past 8000 characters it is cut and ends with `...[truncated, full length N, sha256 <16 hex>]`, where `N` is the length before the cut and the hash prefix lets you tell two truncated values apart. The stored value is exactly 8000 characters. A value the library could not capture reads `[unrecordable: <ExceptionType>]` or `[unrecordable: converter threw <ExceptionType>]`; read either as "this value was not recorded".
+
+None of it is configurable. The full precedence is on [How values are recorded](EF-Core-Integration#how-values-are-recorded).
 
 ---
 

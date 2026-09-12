@@ -1,6 +1,7 @@
 ﻿# API Reference
 
-Complete reference of all public types in the DataVigil packages. Organized by assembly.
+The public types a consumer is expected to use, organized by assembly. Internals such as the interceptors and
+the migrations are left out on purpose.
 
 ---
 
@@ -107,6 +108,20 @@ public interface IAuditCorrelationProvider
     IResult<string> GetTraceId();
 }
 ```
+
+#### `IAuditMetadataEnricher`
+
+```csharp
+public interface IAuditMetadataEnricher
+{
+    IResult<IEnumerable<KeyValuePair<string, string>>> Enrich();
+}
+```
+
+Contributes ambient key/value pairs to `AuditTransaction.Metadata` for the transaction being processed. Several
+enrichers can be registered and the pipeline runs all of them. Return a success result carrying an empty
+sequence when there is nothing to add, never a null response. Keys prefixed `__datavigil.` are reserved by the
+library - see [`AuditMetadataKeys`](#auditmetadatakeys).
 
 #### `IAuditScopeContext : IDisposable`
 
@@ -307,6 +322,12 @@ public class AuditEntry
 }
 ```
 
+`EntityId` is the formatted primary key. The key value goes through the property's EF value converter first,
+then through [`AuditValueFormatter.FormatKey`](#auditvalueformatter): a `byte[]` key is recorded as lowercase
+hex with no separators, a composite key is joined with `,`, and a null part is written as the literal `null`.
+The column is `nvarchar(256)` and nothing guards it; a formatted key longer than 256 characters fails the
+insert. The full set of rules is in [How values are recorded](EF-Core-Integration#how-values-are-recorded).
+
 #### `AuditEntryProperty`
 
 ```csharp
@@ -318,6 +339,12 @@ public class AuditEntryProperty
     public string NewValue { get; set; }
 }
 ```
+
+`OldValue` and `NewValue` hold the recorded form of the value, not a raw `ToString()`. A converter-mapped
+property records the provider value, an enum its member name, a `byte[]` its length as `byte[N]`, and a
+collection or complex type is serialised to JSON and cut at 8000 characters with a visible marker. A value
+that could not be recorded reads `[unrecordable: ...]`. The precedence is spelled out in
+[How values are recorded](EF-Core-Integration#how-values-are-recorded).
 
 #### `AuditUserInfo`
 
@@ -391,9 +418,13 @@ public class FieldGdprRule
     public GdprFieldAction Action { get; set; }
     public Func<string, string> CustomTransformer { get; set; }
     public IEnumerable<string> AllowedRoles { get; set; }
-    public IEnumerable<KeyValuePair<string, string>> AllowedClaims { get; set; }
+    public IDictionary<string, string> AllowedClaims { get; set; }
 }
 ```
+
+`FieldName` is compared with the recorded `PropertyName` exactly, so a collection or complex property, which is
+recorded as one JSON value, is governed by the rule on that property and by nothing inside it. See
+[GDPR Compliance](GDPR-Compliance#rules-match-the-recorded-property-name-not-fields-inside-a-value).
 
 ---
 
@@ -493,12 +524,132 @@ public static class ServiceCollectionExtensions
 }
 ```
 
+### Options
+
+The configuration surface behind `AddAuditTrail(Action<AuditTrailOptions>)`. Every builder method returns the
+instance it was called on, so calls chain.
+
+#### `AuditTrailOptions`
+
+```csharp
+namespace RzR.DataVigil.Core.Options;
+
+public sealed class AuditTrailOptions
+{
+    public EfCoreAuditOptions EfCore { get; }
+    public StorageOptions Storage { get; }
+    public GdprOptions Gdpr { get; }
+    public ICollection<Type> GlobalExclusions { get; }
+
+    public AuditTrailOptions Exclude<TEntity>() where TEntity : class;
+
+    public AuditTrailOptions UseUserResolver<TResolver>()
+        where TResolver : class, IAuditUserResolver;
+
+    public AuditTrailOptions UseSourceResolver<TResolver>()
+        where TResolver : class, IAuditSourceResolver;
+
+    public AuditTrailOptions UseSourceResolver<TResolver>(ServiceLifetime lifetime)
+        where TResolver : class, IAuditSourceResolver;
+}
+```
+
+The three nested option objects are created with the instance; configure them in place. `GlobalExclusions`
+holds the entity types excluded from audit whichever ORM is in use, and `Exclude<TEntity>()` adds one.
+`UseUserResolver` and `UseSourceResolver` register a custom resolver in place of the built-in one. A source
+resolver is registered as scoped unless you pass `ServiceLifetime.Singleton`, which a stateless resolver needs
+when a singleton has to inject `IAuditSourceResolver` without tripping scope validation. `Storage` is described
+under [`StorageOptions`](#storageoptions).
+
+#### `EfCoreAuditOptions`
+
+```csharp
+public sealed class EfCoreAuditOptions
+{
+    public bool IncludeReadsEnabled { get; private set; }
+    public bool IncludeReadPropertiesEnabled { get; private set; }
+    public bool IncludeReadPropertiesValueEnabled { get; private set; }
+
+    public EfCoreAuditOptions Intercept<TContext>() where TContext : class;
+    public EfCoreAuditOptions IncludeReads();
+    public EfCoreAuditOptions IncludeReadProperties();
+
+    public bool ShouldAuditContext(Type contextType);
+}
+```
+
+`Intercept<TContext>()` registers a `DbContext` type for interception. `ShouldAuditContext` returns `true` for
+a registered type, or for any type when nothing was registered, in which case every `IAuditableContext` is
+audited. `IncludeReads()` turns on auditing of `SELECT` queries, and `IncludeReadProperties()` adds the
+property names to each read entry; it has no effect unless reads are enabled.
+`IncludeReadPropertiesValueEnabled` is reserved and is always `false` in this release. Read entries carry
+property names and a formatted `EntityId`, never values.
+
+#### `GdprOptions`
+
+```csharp
+public sealed class GdprOptions
+{
+    public GdprOptions ForEntity<T>(Action<EntityGdprPolicyBuilder<T>> configure)
+        where T : class, IAuditable;
+}
+```
+
+Configures the GDPR policy for one entity type. The rules the builder collected are registered when `configure`
+returns.
+
+#### `EntityGdprPolicyBuilder<T>`
+
+```csharp
+namespace RzR.DataVigil.Core.Gdpr;
+
+public sealed class EntityGdprPolicyBuilder<T> where T : class, IAuditable
+{
+    public EntityGdprPolicyBuilder<T> ExcludeOnStorage(Expression<Func<T, object>> field);
+    public EntityGdprPolicyBuilder<T> MaskOnStorage(Expression<Func<T, object>> field);
+    public EntityGdprPolicyBuilder<T> AnonymizeOnStorage(Expression<Func<T, object>> field);
+    public EntityGdprPolicyBuilder<T> HashOnStorage(Expression<Func<T, object>> field);
+
+    public EntityGdprPolicyBuilder<T> TransformOnStorage(
+        Expression<Func<T, object>> field,
+        Func<string, string> transformer);
+
+    public EntityGdprPolicyBuilder<T> MaskOnRetrieval(
+        Expression<Func<T, object>> field,
+        Action<GdprAccessBuilder> access = null);
+
+    public EntityGdprPolicyBuilder<T> AnonymizeOnRetrieval(
+        Expression<Func<T, object>> field,
+        Action<GdprAccessBuilder> access = null);
+}
+```
+
+The `*OnStorage` methods add a rule applied before the entry is persisted. The `*OnRetrieval` methods add a
+rule applied when the entry is queried, and `access` names the roles and claims that see the value untouched.
+Each `field` must be a member access, otherwise the call throws `ArgumentException`, and only the last member
+is kept as the rule name: `c => c.Email` yields `Email`, and so does `c => c.Profile.Email`, which then matches
+nothing because the recorded property is `Profile`.
+
+#### `GdprAccessBuilder`
+
+```csharp
+public sealed class GdprAccessBuilder
+{
+    public GdprAccessBuilder AllowRoles(params string[] roles);
+    public GdprAccessBuilder AllowClaim(string claimType, string claimValue);
+}
+```
+
+Names who sees a retrieval-ruled value untouched. `AllowRoles` appends to the allowed roles. `AllowClaim` sets
+the value required for a claim type, and a second call for the same type replaces the first. Both end up on
+[`FieldGdprRule`](#fieldgdprrule) as `AllowedRoles` and `AllowedClaims`.
+
 ### AuditPipeline
 
 ```csharp
 namespace RzR.DataVigil.Core.Pipeline;
 
-public class AuditPipeline
+public sealed class AuditPipeline
 {
     public AuditPipeline(
         IAuditUserResolver userResolver,
@@ -540,10 +691,10 @@ container resolves the longest constructor it can satisfy, which in a normal hos
 ```csharp
 namespace RzR.DataVigil.Core.Pipeline;
 
-public class AuditReadCollector
+public sealed class AuditReadCollector
 {
     public void Collect(AuditEntry entry);
-    public Task FlushAsync(CancellationToken ct = default);
+    public Task FlushAsync(CancellationToken cancellationToken = default);
     public bool HasEntries { get; }
 }
 ```
@@ -553,7 +704,7 @@ public class AuditReadCollector
 ```csharp
 namespace RzR.DataVigil.Core.Gdpr;
 
-public class GdprProcessor
+public sealed class GdprProcessor
 {
     public (AuditEntry entry, bool applied, bool fullyAnonymized)
         ApplyStoragePolicies(AuditEntry entry);
@@ -640,6 +791,40 @@ transaction.UserId = AuditColumnValue.TruncateToColumnLength(
     transaction.UserId, AuditColumnLengths.UserId);
 ```
 
+### AuditValueFormatter
+
+```csharp
+namespace RzR.DataVigil.Core.Helpers;
+
+public static class AuditValueFormatter
+{
+    public const int MaxJsonValueLength = 8000;
+
+    public static string Format(object value);
+    public static string FormatKey(object value);
+}
+```
+
+Formats a captured value for the audit trail. The `SaveChanges` path, `AuditReadService` and the MongoDB
+materialization interceptor run values and keys through here, and both methods are public so a manual audit
+entry can carry the same representation the interceptor would produce. The relational SELECT path is the
+exception: it records the raw WHERE-clause parameter as `EntityId` without formatting it, as described under
+[Read auditing](EF-Core-Integration#read-auditing).
+
+`Format` returns `null` for `null`, the member name for an enum, `byte[N]` for a `byte[]` of length `N`, and
+JSON for a type that does not override `ToString()`, cut at `MaxJsonValueLength` characters with a visible
+marker. Simple types record `ToString()` (the list is on
+[How values are recorded](EF-Core-Integration#how-values-are-recorded)). The cap applies only to JSON this
+class generates - a long string property is stored in full.
+
+`FormatKey` follows the same order with two differences: a `byte[]` is recorded as lowercase hex with no
+separators, so a 16-byte key is 32 characters, and JSON is never truncated. A boxed `Nullable<T>` already
+reports its underlying type, so neither method unwraps it.
+
+Neither method applies an EF value converter. The shipped paths resolve the converter first and pass the
+provider value in, and a converter that throws is recorded as `[unrecordable: converter threw <ExceptionType>]`
+before this class is reached. See [How values are recorded](EF-Core-Integration#how-values-are-recorded).
+
 ### StorageOptions
 
 ```csharp
@@ -682,30 +867,48 @@ public static class ServiceCollectionExtensions
         this IServiceCollection services);
 }
 
-public static class DbContextOptionsExtensions
+public static class DbContextOptionsBuilderExtensions
 {
     public static DbContextOptionsBuilder AddAuditInterceptors(
-        this DbContextOptionsBuilder builder,
+        this DbContextOptionsBuilder optionsBuilder,
         IServiceProvider serviceProvider);
 }
 ```
 
+`AddAuditInterceptors` resolves `AuditSaveChangesInterceptor` and `AuditCommandInterceptor` from
+`serviceProvider` and adds both to the options, so `AddAuditTrailEfCore()` must have run on that container
+first.
+
 ### AuditReadService
 
 ```csharp
-namespace RzR.DataVigil.EFCore.Services;
+namespace RzR.DataVigil.EFCore;
 
-public class AuditReadService
+public sealed class AuditReadService
 {
+    public AuditReadService(
+        AuditTrailOptions options,
+        AuditPipeline pipeline,
+        ILogger<AuditReadService> logger);
+
     public Task LogReadAsync<TEntity>(
         DbContext context, TEntity entity,
-        CancellationToken ct = default);
+        CancellationToken cancellationToken = default)
+        where TEntity : class, IAuditable;
 
     public Task LogReadAsync<TEntity>(
         DbContext context, IEnumerable<TEntity> entities,
-        CancellationToken ct = default);
+        CancellationToken cancellationToken = default)
+        where TEntity : class, IAuditable;
 }
 ```
+
+Explicit read logging for EF Core providers without `DbCommandInterceptor` support, such as MongoDB, Cosmos
+and in-memory. Relational providers audit reads on their own through the command interceptor. The primary key
+comes from the EF Core model metadata and is recorded the same way as on the write path; the collection
+overload writes one entry per entity in a single transaction. Both return without doing anything when reads
+are not enabled, the context type is not audited, or the entity type is excluded globally, and a pipeline
+failure is logged rather than thrown.
 
 ---
 
@@ -720,6 +923,10 @@ public static class ServiceCollectionExtensions
 {
     public static IServiceCollection AddAuditTrailAspNetCore(
         this IServiceCollection services);
+
+    public static IServiceCollection AddAuditTrailAspNetCore(
+        this IServiceCollection services,
+        Func<HttpContext, string> routeTemplateAccessor);
 }
 
 public static class ApplicationBuilderExtensions
@@ -728,6 +935,11 @@ public static class ApplicationBuilderExtensions
         this IApplicationBuilder app);
 }
 ```
+
+The second `AddAuditTrailAspNetCore` overload registers the same resolvers as the first and also stamps the
+matched route template onto each transaction under `AuditMetadataKeys.HttpRoute`. `routeTemplateAccessor`
+returns the template for a context, or `null` when none matched. Passing `null` for the accessor itself
+installs nothing and leaves any accessor already installed in place.
 
 ### AspNetCoreCorrelationProvider
 

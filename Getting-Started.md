@@ -185,4 +185,4 @@ after migrating and logs a warning when it is below 13. See [Storage Providers](
 - Add [GDPR policies](GDPR-Compliance) to mask or anonymize sensitive fields
 - Enable [read auditing](EF-Core-Integration#read-auditing) to track SELECT queries
 - Set up [data retention](Advanced-Topics#data-retention) to auto-purge old records
-- Use [entity-level controls](EF-Core-Integration#entity-level-audit-control) to fine-tune what gets audited
+- Use [entity-level controls](EF-Core-Integration#entity-exclusions) to fine-tune what gets audited

@@ -10,7 +10,7 @@ The `RzR.DataVigil.AspNetCore` package plugs into the HTTP pipeline to automatic
 builder.Services.AddAuditTrailAspNetCore();
 ```
 
-This single call registers five things:
+This single call registers five things (six when you pass a route accessor - see below):
 
 | Registration | Lifetime | What it does |
 |-------------|----------|-------------|
@@ -74,7 +74,7 @@ When reading from `HttpContext.User`, it extracts:
 | `UserId` | `NameIdentifier` claim -> `sub` claim -> `Identity.Name` (first match wins) |
 | `UserName` | `Identity.Name` |
 | `IpAddress` | `HttpContext.Connection.RemoteIpAddress` |
-| `Roles` | All claims of type `ClaimTypes.Role` or `"role"` |
+| `Roles` | All claims of type `ClaimTypes.Role` or `"role"`, plus whatever each identity declares as its `ClaimsIdentity.RoleClaimType` |
 | `Claims` | All other claims as a `Dictionary<string, string>` |
 
 If there's no authenticated user (anonymous request), the resolver returns null values and the audit record will have empty user fields.
@@ -119,7 +119,7 @@ If your API gateway or load balancer injects `X-Correlation-Id`, it'll flow thro
 
 ## Read-flush middleware
 
-When read auditing is enabled, SELECT queries accumulate read entries in a scoped `AuditReadCollector` throughout the request. The middleware flushes them after the response:
+This middleware is for MongoDB. With `AddAuditTrailMongoDb()` and read auditing enabled, every entity EF Core materializes during the request adds an entry to a scoped `AuditReadCollector`, and the middleware flushes them after the response:
 
 ```csharp
 var app = builder.Build();
@@ -136,7 +136,9 @@ Under the hood it's a simple inline middleware:
 2. Resolves `AuditReadCollector` from the request scope
 3. If `HasEntries` is true, calls `FlushAsync()` which wraps all collected read entries into an `AuditTransaction` and pushes it through `AuditPipeline.ProcessAsync()`
 
-If there were no reads during the request (or read auditing is disabled), the middleware does nothing.
+SQL Server and PostgreSQL do not use the collector. There, each SELECT's read transaction goes to the pipeline the moment the command completes, and `AddAuditTrailMongoDb()` is the only call that registers `AuditReadCollector` at all. On a relational store the middleware resolves nothing and does nothing; leaving it in is harmless. The same applies when there were no reads during the request or read auditing is off.
+
+The `EntityId` on a Mongo read entry is formatted the same way as on the write path, with one enum caveat described under [Read auditing](EF-Core-Integration#mongodb). Read entries carry property names, never values.
 
 ---
 

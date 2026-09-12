@@ -154,12 +154,50 @@ The `ChangeTrackerEntryBuilder` handles the mapping from EF's `EntityEntry` to a
 | Entity State | OldValue | NewValue | Properties captured |
 |-------------|----------|----------|-------------------|
 | `Added` | null | current value | All properties |
-| `Modified` | original value | current value | Only properties where old ≠ new |
+| `Modified` | original value | current value | Only properties whose model value changed |
 | `Deleted` | original value | null | All properties |
 
-Primary keys are extracted automatically (works with single and composite keys). The entity ID in the `AuditEntry` is the stringified PK - for composite keys, values are joined with `_`.
+"Changed" is decided on the model values, before anything is formatted. The builder asks the property's EF `ValueComparer` first, falls back to `SequenceEqual` for `byte[]`, and to `Equals` for everything else. Two things follow from that. A `byte[]` edit that keeps the same length is recorded, where comparing the formatted `byte[16]` strings would have hidden it. And a converter that produces different output on every call - a random-IV encryptor, say - no longer reports a change for a property nobody touched.
 
-Fields listed in `IAuditableEntity.GetExcludedFields()` are removed after building, so they never show up in the audit entry.
+Primary keys are extracted automatically, single and composite. The key goes through the property's converter and then a key-specific formatter, so a converted key records the provider value and a `byte[]` key records hex rather than `byte[N]`. Composite keys are joined with `,`. The full rules, including the 256-character column limit, are in [How values are recorded](#how-values-are-recorded).
+
+Fields listed in `IAuditableEntity.GetExcludedFields()` are skipped while building, so they never show up in the audit entry.
+
+---
+
+## How values are recorded
+
+`OldValue` and `NewValue` are string columns. The property behind them can be an enum, a converter-mapped column, a `byte[]`, an owned type, a list. Every captured value goes through one fixed precedence, and the first rule that fits decides what is written:
+
+1. `null` records `null`.
+2. An enum records its member name - `Status = "Shipped"`, not `"2"`. This runs before the converter, so `HasConversion<int>()` still records the name.
+3. A property with an EF `ValueConverter` records the provider value. An encrypting converter records ciphertext; the plaintext never reaches the record. A converter that throws records `[unrecordable: converter threw CryptographicException]` (whatever type was thrown) and nothing else.
+4. Simple types - primitives, `string`, `decimal`, `Guid`, `DateTime`, `DateTimeOffset`, `DateOnly`, `TimeOnly`, `TimeSpan`, `Uri`, `Version` - record `ToString()`.
+5. A `byte[]` records its length as `byte[16]`, never the bytes.
+6. A type that does not override `ToString()` - collections, owned and complex types, value objects - is serialised to JSON, so a `ShippingAddress` records `{"Street":"1 High St","City":"Leeds"}` rather than `MyApp.ShippingAddress`.
+7. Anything else records `ToString()`. A C# `record` overrides it, so it lands here, not in JSON.
+
+The converter branch is the change that matters if you are upgrading. Before 2.1.0 the CLR value was recorded even when a converter was configured, so an encrypted column was logged in plaintext. New records use the provider value; rows written before the upgrade are not rewritten.
+
+### `EntityId`
+
+The key follows the same converter step, then a key-specific formatter with two differences. A `byte[]` key is written as lowercase hex with no separators - a `Guid` key converted to `byte[16]` records as `3fa85f6457174562b3fc2c963f66afa6`, 32 characters - because `byte[16]` would give every row the same `EntityId` and make the trail unqueryable by entity. And a key that serialises to JSON is never truncated. Composite keys are joined with `,`, and a `null` part is written as the literal `null`, so a `(TenantId, OrderId)` key of `(7, null)` records as `7,null`. The same rules apply on the `SaveChanges` path, in `AuditReadService`, and in the MongoDB materialization interceptor, with one enum divergence on the MongoDB side described under [Read auditing](#mongodb).
+
+Nothing guards `EntityId`. The column is `nvarchar(256)` and a formatted key longer than that fails the insert on SQL Server and PostgreSQL.
+
+### The JSON budget
+
+JSON the library generates is capped at 8000 characters. Past the cap the value is cut and a marker is appended, and the stored string comes out at 8000 characters, marker included:
+
+```
+...[truncated, full length 41213, sha256 9f86d081884c7d65]
+```
+
+The marker carries the full length and the first 16 hex characters of the SHA-256 of the whole JSON, so two values that differ only past the cut are still told apart. The cap applies to that JSON and to nothing else. A 50 KB `string` property is stored in full; `OldValue` and `NewValue` are `nvarchar(max)` on SQL Server and `text` on PostgreSQL. Serialisation is System.Text.Json with `MaxDepth = 8` and `ReferenceHandler.IgnoreCycles`; when it fails anyway, the property records `[unrecordable: JsonException]`, again with the real exception type. Neither marker falls back to the CLR value, the previous value, or `null`. Read one as "this value was not recorded" - the business write itself was unaffected.
+
+### GDPR rules and JSON values
+
+A complex property is recorded as one audit property holding JSON, and a GDPR rule matches the recorded `PropertyName` by exact ordinal compare. So the rule goes on the container: `MaskOnStorage(c => c.Profile)` masks the whole JSON and `ExcludeOnStorage(c => c.Profile)` drops it. `c => c.Profile.Email` compiles, produces a rule named `Email`, matches nothing and logs nothing. See [GDPR Compliance](GDPR-Compliance#rules-match-the-recorded-property-name-not-fields-inside-a-value).
 
 ---
 
@@ -185,15 +223,19 @@ The `AuditCommandInterceptor` fires after `ReaderExecutedAsync`. It:
 3. Skips non-`IAuditable` entities
 4. Extracts entity IDs from WHERE clause parameters when possible
 5. Optionally captures selected column names
-6. Adds read entries to the scoped `AuditReadCollector`
+6. Wraps the entries in one `AuditTransaction` and sends it straight through `AuditPipeline.ProcessAsync()`
+
+The entity ID on this path is the raw `DbParameter.Value.ToString()`, not the formatted `EntityId` the write path produces. For an `int` or `Guid` key the two agree. For a `byte[]` key they do not - a SELECT by such a key records `System.Byte[]`. Treat the read-path ID on relational stores as best effort.
 
 ### MongoDB
 
-MongoDB uses a different mechanism because queries don't go through `DbCommand`. Instead, `AuditMaterializationInterceptor` (an `IMaterializationInterceptor`) fires every time EF Core materializes an entity. If it's `IAuditable`, a read entry gets collected.
+MongoDB uses a different mechanism because queries don't go through `DbCommand`. Instead, `AuditMaterializationInterceptor` (an `IMaterializationInterceptor`) fires every time EF Core materializes an entity. If it's `IAuditable`, a read entry gets collected in the scoped `AuditReadCollector`.
 
-### Flushing read entries
+The `EntityId` on these entries follows [How values are recorded](#how-values-are-recorded): converter first, then the key formatter, so a converted or `byte[]` key matches what the write path recorded. One divergence: this interceptor applies the converter before the enum check, so an enum key mapped with `HasConversion<int>()` records the number here and the name on the EF paths. Property values are never recorded on read entries; with `IncludeReadProperties()` you get property names, nothing more.
 
-Read entries accumulate during a request. In ASP.NET Core, call `UseAuditReadFlush()` in your middleware pipeline:
+### Flushing read entries (MongoDB)
+
+Only the MongoDB interceptor collects. Read entries accumulate during a request, and in ASP.NET Core you call `UseAuditReadFlush()` in your middleware pipeline to write them out:
 
 ```csharp
 app.UseRouting();
@@ -201,7 +243,7 @@ app.UseAuditReadFlush();    // flushes after downstream completes
 app.MapControllers();
 ```
 
-The middleware resolves `AuditReadCollector`, wraps all collected entries into an `AuditTransaction`, and sends it through `AuditPipeline.ProcessAsync()`.
+The middleware resolves `AuditReadCollector`, wraps all collected entries into an `AuditTransaction`, and sends it through `AuditPipeline.ProcessAsync()`. The collector is registered by `AddAuditTrailMongoDb()` alone. On SQL Server and PostgreSQL each SELECT is written as it happens, so the middleware finds no collector and does nothing - harmless to leave in, but not doing any work.
 
 ### Manual read logging
 

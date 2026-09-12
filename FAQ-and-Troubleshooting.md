@@ -172,14 +172,47 @@ You forgot to register a storage provider. Add one of:
 
 ### GDPR policies aren't being applied
 
-Verify that:
-1. The entity type in `ForEntity<T>()` matches the entity being audited
-2. The property expression points to the right field
-3. The entity implements `IAuditable` (GDPR policies only apply to auditable entities)
+**Symptom.** A rule is configured, the entity is audited, and the stored `OldValue`/`NewValue` still hold the raw value. If no rule on the entity matched, `GdprState` on the transaction is `Original`.
+
+**Cause.** The rule never matched a property. A rule is looked up by exact, case-sensitive comparison against the `PropertyName` the interceptor recorded, and the builder keeps only the last member of the expression you give it. `c => c.Profile.Email` compiles, produces a rule named `Email`, and matches nothing, because the interceptor records `Profile` as one JSON property. Unmatched rules are not logged.
+
+**Fix.** Check these in order:
+
+1. The type in `ForEntity<T>()` is the entity being audited, so `EntityName` matches exactly.
+2. The rule name matches the recorded `PropertyName` exactly, case included. Open a stored record and compare its property list with what you configured.
+3. Complex, owned and collection properties are one JSON property. Target the container - `c => c.Profile`, not `c => c.Profile.Email`. See [GDPR Compliance](GDPR-Compliance#rules-match-the-recorded-property-name-not-fields-inside-a-value).
+4. The entity implements `IAuditable`; policies only run on audited entities.
+5. The property is not excluded from auditing. An excluded property never reaches the processor, so no rule can touch it.
+
+**Validation.** `GdprState` is the reliable check. `Original` means no rule on that entity matched; `PartiallyProcessed` or `FullyAnonymized` means at least one did.
 
 ### Read entries show up but are empty
 
 Make sure you called `IncludeReadProperties()` on the EF Core options. Without it, only entity names and IDs are captured - no property details.
+
+### A property value reads `[unrecordable: ...]`
+
+**Symptom.** `OldValue` or `NewValue` holds `[unrecordable: converter threw CryptographicException]` or `[unrecordable: JsonException]` instead of a value.
+
+**Cause.** Deliberate. The first form means the property's EF `ValueConverter` threw while producing the provider value; the second means System.Text.Json failed to serialise a complex value. In both cases the library writes the marker and nothing else; it does not fall back to the CLR value, the previous value or `null`, so a value it could not capture cannot pass for one it did. The business write was unaffected; only the audit record carries the marker.
+
+**Fix.** Look at the converter or the object graph on the entity and fix whichever threw. Records already written keep their marker. See [EF Core Integration](EF-Core-Integration#how-values-are-recorded).
+
+### Values changed form after upgrading to 2.1.0
+
+**Symptom.** The same property records differently before and after the upgrade. A complex type that used to record its type name now records JSON; a `byte[]` records `byte[16]`; an encrypted property records ciphertext; an enum records its member name even when it is mapped through a converter; a `byte[]` key shows up in `EntityId` as lowercase hex (32 characters for a 16-byte key); a large JSON value ends in `...[truncated, full length N, sha256 ...]`.
+
+**Cause.** 2.1.0 changed how values are recorded. The full precedence is in [EF Core Integration](EF-Core-Integration#how-values-are-recorded).
+
+**Fix.** Nothing to repair. Old rows are not rewritten, so a store that spans the upgrade holds both shapes, and anything that parses `OldValue`/`NewValue` has to accept both. Review two kinds of GDPR rule: a rule on an encrypted property now transforms ciphertext (`HashOnStorage` under a non-deterministic converter no longer gives a stable digest), and a rule for a field inside a JSON container has to target the container. See [GDPR Compliance](GDPR-Compliance#rules-match-the-recorded-property-name-not-fields-inside-a-value).
+
+### A same-length `byte[]` edit is missing, or an encrypted property changes on every save
+
+**Symptom.** Editing a `byte[]` property to a different value of the same length produces no property on the Update entry. Or the opposite: every save records a change on a property with an encrypting converter, with different ciphertext on each side, although the plaintext never changed.
+
+**Cause.** Before 2.1.0 the Update path did not compare model values the way EF does. That is what let a `byte[]` edit slip through and made a converter with per-call output look like a change on every save.
+
+**Fix.** Upgrade. The Update path compares model values - the property's EF `ValueComparer`, then `SequenceEqual` for `byte[]`, then `Equals` - before formatting anything, so a same-length `byte[]` edit is recorded and a non-deterministic converter no longer produces phantom changes. If you still see either, confirm which version of `RzR.DataVigil.EFCore` is actually loaded.
 
 ---
 

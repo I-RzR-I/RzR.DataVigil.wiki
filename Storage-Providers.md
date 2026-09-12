@@ -97,15 +97,23 @@ var app = builder.Build();
 app.Services.MigrateAuditSqlServerDb(); // creates tables if they don't exist
 ```
 
+The migrations are authored against EF Core 5.0 and build their index operations from `MigrationOperation` objects directly, so the one package applies unchanged on EF Core 5 through 9.
+
 ### What gets created
 
-Three tables under the configured schema:
+Seven tables in the `audit` schema - the packaged migrations do not follow `options.Storage.Schema` (see [Advanced Topics](Advanced-Topics#schema-configuration-sql-server--postgresql)) - three that hold the audit trail and four seeded reference tables:
 
 | Table | Columns | Indexes |
 |-------|---------|---------|
 | `audit.AuditTransactions` | Id (PK), Timestamp, UserId, UserName, IpAddress, CorrelationId, TraceId, Source, GdprState, Metadata (JSON) | (Timestamp, Id), (UserId, Timestamp, Id), (CorrelationId, Timestamp, Id), (GdprState, Timestamp, Id) |
 | `audit.AuditEntries` | Id (PK), TransactionId (FK), Action, EntityName, EntityId, EntityTypeName | (TransactionId, Action), (EntityName, Action) |
 | `audit.AuditEntryProperties` | Id (PK, auto-generated), AuditEntryId (FK), PropertyName, PropertyType, OldValue, NewValue | AuditEntryId |
+| `audit.RefAuditActions` | Id (PK), Name, Description | Name (unique) |
+| `audit.RefAuditUserSources` | Id (PK), Name, Description | Name (unique) |
+| `audit.RefGdprFieldActions` | Id (PK), Name, Description | Name (unique) |
+| `audit.RefGdprStorageStates` | Id (PK), Name, Description | Name (unique) |
+
+The `Ref*` tables hold one row per member of the matching enum, so SQL written against the audit tables can join an integer column to its name. Columns and seed rows are in [Data Model](Data-Model#reference-tables).
 
 Cascade delete is configured: removing a transaction removes its entries and properties.
 
@@ -204,6 +212,8 @@ MongoDB uses a document model instead of relational tables. Each `AuditTransacti
 
 The `AuditMongoDbContext` uses `OwnsMany` to map entries and properties as owned types within the transaction document.
 
+What lands in `OldValue`, `NewValue` and `EntityId` is decided before the store sees it, so the document holds the same shapes as a relational row: a `byte[]` property as `byte[16]`, a `byte[]` key as lowercase hex, a complex or collection property as JSON, a converter-mapped property as the provider value. The rules are in [How values are recorded](EF-Core-Integration#how-values-are-recorded).
+
 ### Read auditing with MongoDB
 
 MongoDB doesn't use `DbCommand`, so the relational `AuditCommandInterceptor` won't fire. Instead, MongoDB uses `AuditMaterializationInterceptor`:
@@ -222,6 +232,8 @@ And don't forget the flush middleware:
 ```csharp
 app.UseAuditReadFlush();
 ```
+
+The `EntityId` on a read entry is formatted as on the write path; the one enum divergence is described under [Read auditing](EF-Core-Integration#mongodb). Read entries carry property names, never values.
 
 ### Paging
 
